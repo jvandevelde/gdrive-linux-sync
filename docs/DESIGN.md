@@ -463,6 +463,27 @@ on the sync thread.
 - Dry runs (and `max_transfers = 1`) run every step inline, in order. The test
   suite can be run with `--transfers 4` to exercise everything in parallel.
 
+### Resuming interrupted transfers
+
+- **Downloads** go to `.gdrivesync-tmp/<id>-<headRevisionId>.part`. If the
+  connection drops (`NetworkError` / `AuthExpired`, or Ctrl+C during `pull`) the
+  part is kept; the next attempt opens it for appending and starts the Range
+  requests at its size (`MediaIoBaseDownload._progress`). The MD5 check at the
+  end still guards the result; a part from another revision of the same file is
+  deleted first.
+- **Uploads** over 5 MB use resumable sessions. The session URL is saved in
+  `.gdrivesync-tmp/{create|update}-<file id>.upload` together with the local
+  file's size and mtime as soon as Drive hands it out (written by the worker
+  thread, so it lives in a file rather than the DB). A later attempt for the same,
+  unchanged file sets the request's `resumable_uri` and error state, so
+  googleapiclient asks Drive how many bytes it has (`Content-Range: bytes */N`)
+  and continues from there. A changed file, a non-network failure, or an
+  expired session (404/410, it's restarted) discards it. Creates keep their
+  pre-generated id, so a resumed create is still the same file.
+- Leftovers older than a week (Drive forgets upload sessions after about that)
+  are removed when an engine starts and when `pull` starts; `pull` now only
+  wipes its temp folder after a run without errors.
+
 ### Known limitations / later hardening
 
 - Deleting a folder locally trashes the whole Drive folder, even if something in

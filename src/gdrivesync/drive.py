@@ -14,6 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+import json
+import os
+
 import httplib2
 from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.discovery import build
@@ -186,6 +189,38 @@ def with_retry(fn: Callable[[], T], attempts: int = 6, *,
     raise AssertionError("unreachable")
 
 
+def _session_file(resume_dir: Path | None, kind: str, file_id: str | None) -> Path | None:
+    if resume_dir is None or not file_id:
+        return None
+    return Path(resume_dir) / f"{kind}-{file_id}.upload"
+
+
+def _read_session(session: Path | None, stamp: dict) -> str | None:
+    """The saved upload URL, if it was for this exact file content."""
+    if session is None:
+        return None
+    try:
+        data = json.loads(session.read_text())
+    except (OSError, ValueError):
+        return None
+    if all(data.get(k) == v for k, v in stamp.items()) and data.get("uri"):
+        return data["uri"]
+    _drop(session)  # the file changed since: start over
+    return None
+
+
+def _write_session(session: Path, data: dict) -> None:
+    session.parent.mkdir(parents=True, exist_ok=True)
+    tmp = session.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    os.replace(tmp, session)
+
+
+def _drop(session: Path | None) -> None:
+    if session is not None:
+        session.unlink(missing_ok=True)
+
+
 def is_google_doc(mime: str) -> bool:
     return mime.startswith(GOOGLE_APPS_PREFIX) and mime not in (FOLDER_MIME, SHORTCUT_MIME)
 
@@ -318,10 +353,15 @@ class DriveClient:
 
     # --- content -----------------------------------------------------------
     def download(self, file_id: str, dest: Path) -> None:
-        """Download binary content to dest (caller handles atomic rename)."""
+        """Download binary content to dest (caller handles atomic rename). If dest
+        already holds the start of the file (an interrupted download of the same
+        revision), only the rest is fetched."""
         request = self._svc.files().get_media(fileId=file_id)
-        with open(dest, "wb") as fh:
+        have = dest.stat().st_size if dest.exists() else 0
+        with open(dest, "ab" if have else "wb") as fh:
             downloader = MediaIoBaseDownload(fh, request, chunksize=CHUNK_SIZE)
+            # Not public API, but how the downloader tracks its Range offset.
+            downloader._progress = have
             done = False
             while not done:
                 _, done = self._retry(downloader.next_chunk)
@@ -371,6 +411,7 @@ class DriveClient:
         parent_id: str,
         mtime: float | None = None,
         file_id: str | None = None,
+        resume_dir: Path | None = None,
     ) -> dict:
         body: dict[str, Any] = {"name": name, "parents": [parent_id]}
         if mtime is not None:
@@ -384,10 +425,14 @@ class DriveClient:
                     body=body, media_body=media, fields=FILE_FIELDS
                 ),
                 path,
+                _session_file(resume_dir, "create", file_id),
             ),
         )
 
-    def update_content(self, file_id: str, path: Path, mtime: float | None = None) -> dict:
+    def update_content(
+        self, file_id: str, path: Path, mtime: float | None = None,
+        resume_dir: Path | None = None,
+    ) -> dict:
         body: dict[str, Any] = {}
         if mtime is not None:
             body["modifiedTime"] = _rfc3339(mtime)
@@ -396,6 +441,7 @@ class DriveClient:
                 fileId=file_id, body=body, media_body=media, fields=FILE_FIELDS
             ),
             path,
+            _session_file(resume_dir, "update", file_id),
         )
 
     def update_metadata(
@@ -431,15 +477,55 @@ class DriveClient:
             if err.resp.status != 404:
                 raise
 
-    def _upload(self, make_request: Callable[[MediaFileUpload], Any], path: Path) -> dict:
-        size = path.stat().st_size
+    def _upload(
+        self,
+        make_request: Callable[[MediaFileUpload], Any],
+        path: Path,
+        session: Path | None = None,
+    ) -> dict:
+        """Upload path's content. Big files use a resumable session; with a
+        ``session`` file its URL is kept there until the upload completes, so an
+        interrupted upload of the unchanged file continues where it stopped (in
+        this process or the next) instead of starting over."""
+        st = path.stat()
         mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        resumable = size > RESUMABLE_THRESHOLD
+        resumable = st.st_size > RESUMABLE_THRESHOLD
         media = MediaFileUpload(str(path), mimetype=mime, resumable=resumable, chunksize=CHUNK_SIZE)
         request = make_request(media)
         if not resumable:
             return self._retry(request.execute, write=True)
-        resp = None
-        while resp is None:
-            _, resp = self._retry(request.next_chunk, write=True)
+        stamp = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        saved = _read_session(session, stamp)
+        if saved:
+            # Ask Drive how much it already has, then continue from there
+            # (googleapiclient does this for a request in its error state).
+            request.resumable_uri, request._in_error_state = saved, True
+        def remember() -> None:
+            nonlocal saved
+            if session is not None and not saved and request.resumable_uri:
+                _write_session(session, {**stamp, "uri": request.resumable_uri})
+                saved = request.resumable_uri
+
+        try:
+            resp = None
+            while resp is None:
+                try:
+                    _, resp = self._retry(request.next_chunk, write=True)
+                except HttpError as err:
+                    if not saved or err.resp.status not in (404, 410):
+                        raise
+                    log.info("upload session for %s expired; starting over", path.name)
+                    saved = None
+                    _drop(session)
+                    request = make_request(MediaFileUpload(
+                        str(path), mimetype=mime, resumable=True, chunksize=CHUNK_SIZE))
+                    continue
+                remember()
+        except (NetworkError, AuthExpired, KeyboardInterrupt):
+            remember()  # the session may exist even if its first chunk failed
+            raise  # …and is kept for next time
+        except BaseException:
+            _drop(session)
+            raise
+        _drop(session)
         return resp

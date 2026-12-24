@@ -38,6 +38,7 @@ from gdrivesync.oplog import OpLog
 from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, to_local, to_remote
 from gdrivesync.pull import (
     PullError,
+    clean_tmp,
     conflict_name,
     fetch_part,
     list_subtree,
@@ -147,6 +148,8 @@ class SyncEngine:
         self.db = db
         self.root = Path(root).expanduser().resolve()
         self.tmp = self.root / TMP_DIRNAME
+        if not dry_run:
+            clean_tmp(self.tmp)  # recent partial transfers are kept and resumed
         self.excluded = set(excluded)
         self.rules = rules or IgnoreRules(BUILTIN_IGNORES)
         self.settle_s = settle_s
@@ -315,7 +318,7 @@ class SyncEngine:
             }
         with self._activity(rel):
             f = yield lambda: self.client.upload_new(
-                path, name, parent_id, mtime=mtime, file_id=file_id)
+                path, name, parent_id, mtime=mtime, file_id=file_id, resume_dir=self.tmp)
         self._op("upload", rel, file_id=f["id"], size=int(f.get("size", 0)), md5=f.get("md5Checksum"))
         return f
 
@@ -329,7 +332,8 @@ class SyncEngine:
             f.update(md5Checksum=md5_file(path), size=str(size))
             return f
         with self._activity(rel):
-            f = yield lambda: self.client.update_content(file_id, path, mtime=mtime)
+            f = yield lambda: self.client.update_content(
+                file_id, path, mtime=mtime, resume_dir=self.tmp)
         self._op("update", rel, file_id=file_id, size=int(f.get("size", 0)), md5=f.get("md5Checksum"))
         return f
 

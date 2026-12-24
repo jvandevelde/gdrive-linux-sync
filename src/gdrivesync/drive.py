@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import mimetypes
 import random
 import socket
@@ -18,6 +19,8 @@ from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+
+log = logging.getLogger("gdrivesync.drive")
 
 FOLDER_MIME = "application/vnd.google-apps.folder"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
@@ -85,18 +88,92 @@ def _should_retry(err: HttpError) -> bool:
     return False
 
 
-def with_retry(fn: Callable[[], T], attempts: int = 6) -> T:
+def _is_rate_limit(err: HttpError) -> bool:
+    if err.resp.status == 429:
+        return True
+    try:
+        return any(e.get("reason") in ("rateLimitExceeded", "userRateLimitExceeded")
+                   for e in err.error_details or [])
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _retry_after(err: HttpError) -> float | None:
+    try:
+        return max(0.0, float(err.resp.get("retry-after")))
+    except (TypeError, ValueError):
+        return None
+
+
+class RateLimiter:
+    """Token buckets shared by every thread using one DriveClient: one for all
+    requests, a slower one for writes (Drive throttles sustained writes at a few
+    per second per user). When Drive says "slow down", ``cool_down`` makes every
+    thread wait, so parallel transfers back off together instead of each
+    retrying into the limit."""
+
+    def __init__(self, rate: float = 10.0, burst: float = 20.0,
+                 write_rate: float = 3.0, write_burst: float = 10.0):
+        self._lock = threading.Lock()
+        self._buckets = {False: [rate, burst, burst], True: [write_rate, write_burst, write_burst]}
+        self._last = time.monotonic()
+        self._cooldown_until = 0.0
+
+    def _refill(self, now: float) -> None:
+        dt, self._last = now - self._last, now
+        for b in self._buckets.values():
+            b[2] = min(b[1], b[2] + dt * b[0])
+
+    def acquire(self, write: bool = False) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._refill(now)
+                if now < self._cooldown_until:
+                    wait = self._cooldown_until - now
+                else:
+                    need = [self._buckets[False]] + ([self._buckets[True]] if write else [])
+                    short = [(1 - b[2]) / b[0] for b in need if b[2] < 1]
+                    if not short:
+                        for b in need:
+                            b[2] -= 1
+                        return
+                    wait = max(short)
+            time.sleep(wait)
+
+    def cool_down(self, seconds: float) -> None:
+        with self._lock:
+            until = time.monotonic() + seconds
+            if until <= self._cooldown_until:
+                return
+            if self._cooldown_until < time.monotonic():
+                log.warning("Google Drive asked us to slow down; pausing requests for %.0f s",
+                            seconds)
+            self._cooldown_until = until
+
+
+def with_retry(fn: Callable[[], T], attempts: int = 6, *,
+               limiter: RateLimiter | None = None, write: bool = False) -> T:
     """Call fn, retrying with exponential backoff + jitter on transient errors.
     Connection problems get one quick retry, then raise NetworkError; a refused
-    sign-in raises AuthExpired."""
+    sign-in raises AuthExpired. With a limiter, each attempt waits its turn and
+    a rate-limit answer pauses every caller of that limiter."""
     network_failures = 0
     for i in range(attempts):
+        if limiter is not None:
+            limiter.acquire(write)
         try:
             return fn()
         except HttpError as err:
             if i == attempts - 1 or not _should_retry(err):
                 raise
-            time.sleep(min(2**i, 32) + random.random())
+            delay = min(2**i, 32) + random.random()
+            if _is_rate_limit(err):
+                delay = max(delay, _retry_after(err) or 0.0)
+                if limiter is not None:
+                    limiter.cool_down(delay)
+                    continue
+            time.sleep(delay)
         except RefreshError as err:
             if getattr(err, "retryable", False):
                 raise NetworkError(f"couldn't refresh the Google sign-in: {err}") from err
@@ -118,7 +195,10 @@ class DriveClient:
     googleapiclient service (httplib2) is not thread-safe, so each thread
     lazily builds its own."""
 
+    limiter: RateLimiter | None = None
+
     def __init__(self, credentials: Any):
+        self.limiter = RateLimiter()
         self._creds = credentials
         self._creds_gen = 0
         self._local = threading.local()
@@ -130,6 +210,9 @@ class DriveClient:
         self._creds = credentials
         self._creds_gen += 1
 
+    def _retry(self, fn: Callable[[], T], write: bool = False) -> T:
+        return with_retry(fn, limiter=self.limiter, write=write)
+
     @property
     def _svc(self) -> Any:
         svc = getattr(self._local, "svc", None)
@@ -140,20 +223,20 @@ class DriveClient:
 
     # --- account -----------------------------------------------------------
     def about(self) -> dict:
-        return with_retry(
+        return self._retry(
             lambda: self._svc.about()
             .get(fields="user(displayName, emailAddress), storageQuota")
             .execute()
         )
 
     def root_id(self) -> str:
-        return with_retry(lambda: self._svc.files().get(fileId="root", fields="id").execute())["id"]
+        return self._retry(lambda: self._svc.files().get(fileId="root", fields="id").execute())["id"]
 
     # --- listing -----------------------------------------------------------
     def get_file(self, file_id: str) -> dict | None:
         """File metadata, or None if it no longer exists / isn't accessible."""
         try:
-            return with_retry(
+            return self._retry(
                 lambda: self._svc.files().get(fileId=file_id, fields=FILE_FIELDS).execute()
             )
         except HttpError as err:
@@ -182,7 +265,7 @@ class DriveClient:
     def _paged_files(self, q: str) -> Iterator[dict]:
         token = None
         while True:
-            resp = with_retry(
+            resp = self._retry(
                 lambda: self._svc.files()
                 .list(
                     q=q,
@@ -200,7 +283,7 @@ class DriveClient:
 
     # --- changes -----------------------------------------------------------
     def start_page_token(self) -> str:
-        return with_retry(lambda: self._svc.changes().getStartPageToken().execute())[
+        return self._retry(lambda: self._svc.changes().getStartPageToken().execute())[
             "startPageToken"
         ]
 
@@ -210,7 +293,7 @@ class DriveClient:
         token = page_token
         while True:
             try:
-                resp = with_retry(
+                resp = self._retry(
                     lambda: self._svc.changes()
                     .list(
                         pageToken=token,
@@ -241,14 +324,14 @@ class DriveClient:
             downloader = MediaIoBaseDownload(fh, request, chunksize=CHUNK_SIZE)
             done = False
             while not done:
-                _, done = with_retry(downloader.next_chunk)
+                _, done = self._retry(downloader.next_chunk)
 
     # --- writes ------------------------------------------------------------
     def generate_id(self) -> str:
         """A fresh Drive file id to create a file with (makes creates idempotent)."""
         with self._ids_lock:
             if not self._ids:
-                resp = with_retry(
+                resp = self._retry(
                     lambda: self._svc.files()
                     .generateIds(count=20, space="drive", type="files")
                     .execute()
@@ -275,8 +358,9 @@ class DriveClient:
             body["id"] = file_id
         return self._create_idempotent(
             file_id,
-            lambda: with_retry(
-                lambda: self._svc.files().create(body=body, fields=FILE_FIELDS).execute()
+            lambda: self._retry(
+                lambda: self._svc.files().create(body=body, fields=FILE_FIELDS).execute(),
+                write=True,
             ),
         )
 
@@ -328,18 +412,20 @@ class DriveClient:
             kw["addParents"] = add_parent
         if remove_parent:
             kw["removeParents"] = remove_parent
-        return with_retry(
+        return self._retry(
             lambda: self._svc.files()
             .update(fileId=file_id, body=body, fields=FILE_FIELDS, **kw)
-            .execute()
+            .execute(),
+            write=True,
         )
 
     def trash(self, file_id: str) -> None:
         try:
-            with_retry(
+            self._retry(
                 lambda: self._svc.files()
                 .update(fileId=file_id, body={"trashed": True}, fields="id")
-                .execute()
+                .execute(),
+                write=True,
             )
         except HttpError as err:
             if err.resp.status != 404:
@@ -352,8 +438,8 @@ class DriveClient:
         media = MediaFileUpload(str(path), mimetype=mime, resumable=resumable, chunksize=CHUNK_SIZE)
         request = make_request(media)
         if not resumable:
-            return with_retry(request.execute)
+            return self._retry(request.execute, write=True)
         resp = None
         while resp is None:
-            _, resp = with_retry(request.next_chunk)
+            _, resp = self._retry(request.next_chunk, write=True)
         return resp

@@ -397,6 +397,15 @@ starts without a network. The tray shows *Can't reach Google Drive* /
 *Sign in to Google Drive again* (the latter clickable → Settings → Account, plus
 one notification).
 
+### Rate limits
+
+Every `DriveClient` call goes through one shared `RateLimiter` (two token buckets:
+≈10 requests/s with a burst of 20, and ≈3 writes/s with a burst of 10 for creates,
+uploads, updates and trashes). A 429 or 403 `rateLimitExceeded` /
+`userRateLimitExceeded` answer sets a shared pause (the backoff step, or Drive's
+`Retry-After` if longer) that every thread waits out before its next request, so
+parallel workers back off together; it's logged once per pause.
+
 ### Known limitations / later hardening
 
 - Transfers run one at a time in the service (only the initial pull is parallel).

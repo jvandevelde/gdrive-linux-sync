@@ -484,6 +484,18 @@ on the sync thread.
   are removed when an engine starts and when `pull` starts; `pull` now only
   wipes its temp folder after a run without errors.
 
+### Packaging
+
+`packaging/build-deb.sh` builds `dist/gdrivesync_<version>_all.deb` with plain
+`dpkg-deb` (no debhelper): the package in `/usr/lib/python3/dist-packages`, a
+`/usr/bin/gdrivesync` launcher on the system Python, the user unit in
+`/usr/lib/systemd/user/` (`ExecStart=/usr/bin/gdrivesync daemon`) and the docs.
+It depends on Ubuntu's own `python3-googleapi`, `python3-google-auth-oauthlib`,
+`python3-watchdog`, `python3-jeepney` and the GTK/libadwaita introspection
+packages, and recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` /
+`prerm` byte-compile / clean up with `py3compile` / `py3clean` when present.
+Desktop integration stays per user (`gdrivesync install-desktop`).
+
 ### Known limitations / later hardening
 
 - Deleting a folder locally trashes the whole Drive folder, even if something in
@@ -499,5 +511,5 @@ on the sync thread.
 3. ✅ **D-Bus + Nautilus** — status emblems/column, context menu, link-file
    handler, sidebar bookmarks (needs a check on a real desktop).
 4. ✅ **Tray + settings UI.**
-5. **Hardening** — selective sync, large trees (100k+ files), offline/resume,
-   rate limits, `.deb` packaging.
+5. ✅ **Hardening** — selective sync, large trees (100k+ files), offline/resume,
+   rate limits, parallel transfers, `.deb` packaging.

@@ -257,7 +257,8 @@ docs/
 - `daemon.py` runs everything on one thread; the watchdog thread only enqueues.
   Local events are debounced (2 s quiet, max 15 s). Watcher rename events are
   applied directly so renaming a big folder is one API call; a full scan runs
-  every 10 min as a safety net (every 60 s if inotify is unavailable). Remote
+  every 10 min as a safety net (every 60 s if inotify is unavailable); other passes
+  only look at the folders that changed (see *Large trees*). Remote
   polling backs off exponentially on errors.
 - Remote items that fail to apply are stored in `kv.remote_retry_ids` and
   re-fetched next pass, so the change-feed position can always advance.
@@ -405,6 +406,33 @@ uploads, updates and trashes). A 429 or 403 `rateLimitExceeded` /
 `userRateLimitExceeded` answer sets a shared pause (the backoff step, or Drive's
 `Retry-After` if longer) that every thread waits out before its next request, so
 parallel workers back off together; it's logged once per pause.
+
+### Large trees
+
+Measured on 100k files in 1,050 folders (`pytest -m slow tests/test_scale.py`):
+a full local pass dropped from 1.8 s to 1.0 s, and the pass after a local change
+now takes ~25 ms.
+
+- **Scoped local passes.** The watcher reports the folder of every event (and the
+  folder itself for folder events); the daemon collects them per pair and calls
+  `local_pass(scope)`, which scans only those folders' entries — descending only
+  into folders the DB doesn't know (new, so all their contents are new) — and
+  compares them with `db.in_dir()` for each. A tracked folder that vanished or
+  became a file pulls in all its DB descendants, so deletions and moves out of it
+  are seen. A scoped folder that no longer exists is replaced by its nearest
+  existing parent. Interrupted creates outside the scope are left for a full
+  pass. Files still being written are reported in `engine.deferred_dirs` and
+  rescanned once settled. Startup, Sync Now, reconnecting, conflicts the pass
+  created, and the 10-minute safety net still do full passes.
+- **State DB (schema 2).** An indexed virtual column `dir` (the folder part of
+  `rel_path`, computed in SQL) backs `in_dir()`; `descendants()` is a range scan on
+  the `rel_path` index; `PRAGMA synchronous=NORMAL` (safe with WAL). Schema-1 DBs
+  are migrated in place on open.
+- **Ignore rules** are compiled into one regex per kind, and the scan only checks
+  each entry's own name (its parents were already checked).
+- **Watcher health.** If the watchdog observer or one of its threads dies (e.g.
+  inotify runs out of watches for new folders), the service logs it and falls back
+  to a full scan every 60 s.
 
 ### Known limitations / later hardening
 

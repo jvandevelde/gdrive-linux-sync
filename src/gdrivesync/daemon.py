@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import posixpath
 import queue
 import signal
 import threading
@@ -63,7 +64,11 @@ class _Handler(FileSystemEventHandler):
             return
         if event.event_type == "moved" and src and dest:
             self.q.put(("move", self.index, (src, dest)))
-        self.q.put(("dirty", self.index, None))
+        # The folders to rescan: where it happened (and the folder itself).
+        dirs = {posixpath.dirname(r) for r in (src, dest) if r is not None}
+        if event.is_directory:
+            dirs.update(r for r in (src, dest) if r)
+        self.q.put(("dirty", self.index, dirs))
 
 
 @dataclass
@@ -73,10 +78,28 @@ class _Slot:
     last_event: float | None = None
     moves: list[tuple[str, str]] = field(default_factory=list)
     disabled: bool = False  # state DB unusable and couldn't be rebuilt
+    # What the next local pass looks at: everything, or just these folders.
+    full: bool = False
+    dirs: set[str] = field(default_factory=set)
 
-    def mark(self, now: float) -> None:
+    def mark(self, now: float, dirs=None) -> None:
+        """Something changed: in ``dirs`` (folders), or anywhere if None."""
         self.last_event = now
         self.first_dirty = self.first_dirty or now
+        if dirs is None:
+            self.full = True
+        else:
+            self.dirs.update(dirs)
+
+    def mark_now(self, now: float) -> None:
+        """Scan everything, without waiting for the debounce."""
+        self.full = True
+        self.first_dirty, self.last_event = now, now - DEBOUNCE_S
+
+    def take_scope(self) -> set[str] | None:
+        scope = None if self.full else self.dirs
+        self.full, self.dirs = False, set()
+        return scope
 
     def due(self, now: float) -> bool:
         return self.first_dirty is not None and (
@@ -120,6 +143,7 @@ class Daemon:
         self.q: queue.Queue = queue.Queue()
         self._stop = threading.Event()
         self._observer: Observer | None = None
+        self.watching = False
         self.paused = False
         self._poll_now = False
         # ONLINE, OFFLINE (Drive unreachable) or SIGNED_OUT (sign-in refused).
@@ -162,7 +186,7 @@ class Daemon:
         def go():
             now = time.monotonic()
             for slot in self._active():
-                slot.first_dirty, slot.last_event = now, now - DEBOUNCE_S
+                slot.mark_now(now)
             self._poll_now = True
             self._next_probe, self._probe_delay = now, PROBE_MIN_S  # if offline: retry now
         self.call_soon(go)
@@ -241,9 +265,13 @@ class Daemon:
         self.connection, self.connection_error = ONLINE, ""
         self._probe_delay = PROBE_MIN_S
         for slot in self._active():
-            slot.first_dirty, slot.last_event = now, now - DEBOUNCE_S
+            slot.mark_now(now)
         self._poll_now = True
         self._notify_state()
+
+    def _watcher_alive(self) -> bool:
+        obs = self._observer
+        return obs is not None and obs.is_alive() and all(e.is_alive() for e in obs.emitters)
 
     def _safe(self, what: str, fn, *args, slot: "_Slot | None" = None):
         try:
@@ -285,6 +313,7 @@ class Daemon:
     def _local(self, slot: _Slot, now: float) -> None:
         eng = slot.engine
         slot.first_dirty = slot.last_event = None
+        scope = slot.take_scope()
         while slot.moves and self.connection == ONLINE:
             src, dest = slot.moves[0]
             self._safe(f"[{self._label(eng)}] move", eng.local_move_event, src, dest, slot=slot)
@@ -292,10 +321,14 @@ class Daemon:
                 slot.moves.pop(0)
         if self.connection != ONLINE:
             return  # everything stays pending; reconnecting rescans
-        stats = self._safe(f"[{self._label(eng)}] local sync", eng.local_pass, slot=slot)
+        stats = self._safe(f"[{self._label(eng)}] local sync", eng.local_pass, scope, slot=slot)
         if stats and stats.changed:
             log.info("[%s] local: %s", self._label(eng), _summary(stats))
         if (stats and stats.deferred) or eng.dirty:
+            # Look again once files still being written have settled (and
+            # everywhere if the pass created files of its own, e.g. conflicts).
+            slot.full = slot.full or eng.dirty
+            slot.dirs.update(eng.deferred_dirs)
             eng.dirty = False
             slot.first_dirty = slot.last_event = now + eng.settle_s - DEBOUNCE_S
 
@@ -382,6 +415,7 @@ class Daemon:
     # ---------------------------------------------------------------- loop
     def run(self) -> None:
         watching = self._start_watcher()
+        self.watching = watching
         full_scan_every = FULL_SCAN_S if watching else FULL_SCAN_NO_WATCH_S
         for s in self.slots:
             log.info("Syncing %s ⇄ Drive %s", s.engine.root, self._label(s.engine))
@@ -391,7 +425,7 @@ class Daemon:
         next_remote = now
         next_full = now + full_scan_every
         for s in self.slots:  # scan once at startup to catch offline changes
-            s.first_dirty, s.last_event = now, now - DEBOUNCE_S
+            s.mark_now(now)
         remote_failures = 0
 
         try:
@@ -416,7 +450,7 @@ class Daemon:
                         slot = self.slots[idx]
                         if kind == "move":
                             slot.moves.append(payload)
-                        slot.mark(time.monotonic())
+                        slot.mark(time.monotonic(), payload if kind == "dirty" else ())
                         item = self.q.get_nowait()
                 except queue.Empty:
                     pass
@@ -449,11 +483,25 @@ class Daemon:
                     if remote_failures == 0:
                         self.full_checks_due()
 
+                if watching and not self._watcher_alive():
+                    # e.g. inotify ran out of watches for new folders mid-run
+                    log.warning(
+                        "File watching stopped working; scanning every %ds instead. "
+                        "Raise fs.inotify.max_user_watches for a tree this large, then "
+                        "restart the service.", FULL_SCAN_NO_WATCH_S,
+                    )
+                    watching = self.watching = False
+                    full_scan_every = FULL_SCAN_NO_WATCH_S
+                    next_full = min(next_full, now + full_scan_every)
+                    for slot in self._active():
+                        slot.mark_now(now)
                 if now >= next_full:
                     next_full = now + full_scan_every
                     for slot in self._active():
                         if slot.first_dirty is None:
-                            slot.first_dirty, slot.last_event = now, now - DEBOUNCE_S
+                            slot.mark_now(now)
+                        else:
+                            slot.full = True  # a scoped pass is due anyway: widen it
         finally:
             if self._observer:
                 self._observer.stop()

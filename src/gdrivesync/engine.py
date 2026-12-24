@@ -152,6 +152,9 @@ class SyncEngine:
         # Set when we create untracked local files (conflicted copies) that the
         # next local pass needs to upload.
         self.dirty = False
+        # Folders holding files that were still being written during the last
+        # local pass (the daemon rescans them once they've settled).
+        self.deferred_dirs: set[str] = set()
         # rel_path -> last error, for status reporting (D-Bus later).
         self.errors: dict[str, str] = {}
         self._stats = PassStats()
@@ -753,20 +756,36 @@ class SyncEngine:
 
     # ================================================================ local → remote
 
-    def local_pass(self) -> PassStats:
+    def local_pass(self, scope: Iterable[str] | None = None) -> PassStats:
+        """Push local changes to Drive. ``scope``: only look at these folders
+        (relative, "" = root) — e.g. the ones the file watcher saw change. A
+        folder's new subfolders are scanned fully; everything else is left for
+        a later full pass (the default)."""
         self._stats = PassStats()
+        self.deferred_dirs = set()
         if not self.root.is_dir():
             raise SyncError(f"Sync folder {self.root} is missing; not syncing deletions.")
         self._guard("(excluded folders)", self.reconcile_exclusions)
         now = time.time()
-        found = scan(self.root, self.rules)
+        excluded_paths = list(self._excluded_paths().values())
+        if scope is None or self.dry_run:
+            dirs = None
+            found = scan(self.root, self.rules)
+            tracked = {it.rel_path: it for it in self.db.all()}
+        else:
+            dirs = self._scope_dirs(scope, excluded_paths)
+            found = scan(self.root, self.rules, dirs, descend=self._untracked_folder)
+            tracked = {it.rel_path: it for d in dirs for it in self.db.in_dir(d)}
+            for rel, it in list(tracked.items()):
+                if it.is_folder and (rel not in found or not is_dir_stat(found[rel])):
+                    # gone or replaced by a file: everything that was inside too
+                    tracked.update((c.rel_path, c) for c in self.db.descendants(rel))
         # Never upload into an excluded folder's place.
         if self.dry_run:
             found = self._virtualize(found)
-        for ex in self._excluded_paths().values():
+        for ex in excluded_paths:
             for rel in [r for r in found if r == ex or r.startswith(ex + "/")]:
                 del found[rel]
-        tracked = {it.rel_path: it for it in self.db.all()}
 
         def settled(st: os.stat_result) -> bool:
             return now - st.st_mtime >= self.settle_s
@@ -786,7 +805,7 @@ class SyncEngine:
         new_files = [r for r in new if not is_dir_stat(found[r])]
 
         # Finish or clean up creates interrupted by a crash.
-        self._recover_intents(found, tracked)
+        self._recover_intents(found, tracked, dirs)
 
         # 0. A path that switched between file and folder: drop the old remote item.
         for it in type_changed:
@@ -800,7 +819,7 @@ class SyncEngine:
         new_files = self._detect_moves(missing, new_files, found, settled)
 
         n_missing = sum(1 for it in missing.values() if not it.is_folder)
-        n_files = sum(1 for it in tracked.values() if not it.is_folder)
+        n_files = self.db.count_files()
         if (
             not self.allow_mass_delete
             and n_missing > self.mass_delete_limit
@@ -822,7 +841,7 @@ class SyncEngine:
         # 4. New files.
         for rel in new_files:
             if not settled(found[rel]):
-                self._stats.deferred += 1
+                self._defer(rel)
                 continue
             self._guard(rel, self._local_new_file, rel, found[rel])
 
@@ -834,11 +853,34 @@ class SyncEngine:
             if self.db.by_id(it.file_id) is None:
                 continue  # handled above
             if not settled(st):
-                self._stats.deferred += 1
+                self._defer(rel)
                 continue
             self._guard(rel, self._local_modified, it, st)
 
         return self._stats
+
+    def _defer(self, rel: str) -> None:
+        """Still being written: look at it again (its folder) once it settles."""
+        self._stats.deferred += 1
+        self.deferred_dirs.add(posixpath.dirname(rel))
+
+    def _untracked_folder(self, rel: str) -> bool:
+        it = self.db.by_path(rel)
+        return it is None or not it.is_folder
+
+    def _scope_dirs(self, scope: Iterable[str], excluded_paths: list[str]) -> set[str]:
+        """The folders to scan for a scoped pass: each requested folder, or its
+        nearest existing parent if it's gone (so its removal is noticed)."""
+        dirs = set()
+        for d in scope:
+            while d and not (self.root / d).is_dir():
+                d = posixpath.dirname(d)
+            under = lambda p, d=d: d == p or d.startswith(p + "/")  # noqa: E731
+            if d and (self.rules.ignored(d) or any(under(ex) for ex in excluded_paths)
+                      or under(TMP_DIRNAME)):
+                continue
+            dirs.add(d)
+        return dirs
 
     def _guard(self, rel: str, fn, *args) -> None:
         try:
@@ -992,10 +1034,12 @@ class SyncEngine:
             self._stats.trashed_remote += 1
         self.db.remove_pending(intent["rel_path"])
 
-    def _recover_intents(self, found: dict, tracked: dict) -> None:
+    def _recover_intents(self, found: dict, tracked: dict, dirs: set[str] | None) -> None:
         """Settle creates journaled by an earlier run that didn't finish."""
         for intent in self.db.all_pending():
             rel = intent["rel_path"]
+            if dirs is not None and rel not in found and posixpath.dirname(rel) not in dirs:
+                continue  # outside this scoped pass: can't tell whether it's still there
             if self.db.by_id(intent["file_id"]) is not None:
                 self.db.remove_pending(rel)  # it completed; only the cleanup was lost
             elif rel in found and rel not in tracked:

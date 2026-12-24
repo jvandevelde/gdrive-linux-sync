@@ -30,3 +30,5 @@ gdrivesync = ["desktop/*"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = ["slow: big-tree benchmarks (run with -m slow)"]
+addopts = "-m 'not slow'"

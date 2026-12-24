@@ -87,3 +87,26 @@ def test_daemon_multiple_pairs(tmp_path, monkeypatch):
     finally:
         dm.stop()
         t.join(timeout=5)
+
+
+def test_daemon_falls_back_to_scanning_when_the_watcher_dies(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_mod, "DEBOUNCE_S", 0.1)
+    monkeypatch.setattr(daemon_mod, "FULL_SCAN_NO_WATCH_S", 0.5)
+    drive = FakeDrive()
+    db = StateDB(tmp_path / "state.db")
+    root = tmp_path / "Drive"
+    pull(drive, db, root, log=lambda m: None)
+    dm = Daemon(SyncEngine(drive, db, root, settle_s=0), poll_interval_s=0.3)
+    t = threading.Thread(target=dm.run, daemon=True)
+    t.start()
+    try:
+        assert wait_for(lambda: dm.watching)
+        for e in list(dm._observer.emitters):  # as if inotify gave up
+            e.stop()
+            e.join()
+        assert wait_for(lambda: not dm.watching)
+        (root / "unwatched.txt").write_bytes(b"u")  # no events now: found by the scans
+        assert wait_for(lambda: drive.live().get("unwatched.txt") == b"u")
+    finally:
+        dm.stop()
+        t.join(timeout=5)

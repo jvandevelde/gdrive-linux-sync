@@ -81,7 +81,12 @@ class PairLock:
     def __exit__(self, *exc) -> None:
         self.release()
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# Folder part of rel_path in plain SQL: strip trailing non-'/' characters, then the
+# '/' ("a/b/c.txt" → "a/b", "c.txt" → "").
+_DIR_EXPR = "rtrim(rtrim(rel_path, replace(rel_path, '/', '')), '/')"
+_DIR_COLUMN = f"dir TEXT GENERATED ALWAYS AS ({_DIR_EXPR}) VIRTUAL"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -96,7 +101,9 @@ CREATE TABLE IF NOT EXISTS items (
     remote_rev      TEXT,                -- headRevisionId at last sync
     remote_mtime    TEXT,                -- RFC3339 modifiedTime at last sync
     local_mtime_ns  INTEGER,             -- local st_mtime_ns at last sync
-    local_size      INTEGER
+    local_size      INTEGER,
+    -- local folder of rel_path (schema 2): indexed for "what's in this folder"
+    """ + _DIR_COLUMN + """
 );
 CREATE INDEX IF NOT EXISTS items_parent ON items(parent_id);
 
@@ -153,8 +160,20 @@ class StateDB:
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
+        # With WAL this can't corrupt the DB; a power cut may lose the last few
+        # commits, which the next pass redoes (decisions are idempotent and
+        # creates are journaled). Saves an fsync per item on big syncs.
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.set("schema_version", str(SCHEMA_VERSION))
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_xinfo(items)")}
+        with self.conn:
+            if "dir" not in cols:  # schema 1 → 2
+                self.conn.execute(f"ALTER TABLE items ADD COLUMN {_DIR_COLUMN}")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS items_dir ON items(dir)")
 
     @classmethod
     def open_checked(cls, path: Path) -> tuple["StateDB", Path | None]:
@@ -267,23 +286,21 @@ class StateDB:
 
     def descendants(self, rel_path: str) -> list[Item]:
         """All items below folder rel_path (not including it)."""
+        # A range on the rel_path index: everything from "a/" up to "a0"
+        # ('0' sorts right after '/').
         rows = self.conn.execute(
-            "SELECT * FROM items WHERE substr(rel_path, 1, ?) = ?",
-            (len(rel_path) + 1, rel_path + "/"),
+            "SELECT * FROM items WHERE rel_path > ? AND rel_path < ?",
+            (rel_path + "/", rel_path + "0"),
         )
         return [self._row(r) for r in rows]
 
     def in_dir(self, dir_rel: str) -> list[Item]:
         """Items directly inside local folder dir_rel ("" = sync root)."""
-        if dir_rel == "":
-            rows = self.conn.execute("SELECT * FROM items WHERE instr(rel_path, '/') = 0")
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM items WHERE substr(rel_path, 1, ?) = ? "
-                "AND instr(substr(rel_path, ?), '/') = 0",
-                (len(dir_rel) + 1, dir_rel + "/", len(dir_rel) + 2),
-            )
+        rows = self.conn.execute("SELECT * FROM items WHERE dir = ?", (dir_rel,))
         return [self._row(r) for r in rows]
+
+    def count_files(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM items WHERE NOT is_folder").fetchone()[0]
 
     def move_prefix(self, old: str, new: str) -> None:
         """Re-path a folder and everything below it."""
@@ -307,5 +324,6 @@ class StateDB:
         if row is None:
             return None
         data = dict(row)
+        data.pop("dir", None)
         data["is_folder"] = bool(data["is_folder"])
         return Item(**data)

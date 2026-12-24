@@ -428,6 +428,7 @@ def _build_engine(settings, pair, client, oplog=None, rules=None):
         rules=rules or IgnoreRules.load(),
         name=pair.name,
         oplog=oplog,
+        max_transfers=settings.max_transfers,
     )
 
 
@@ -956,7 +957,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     cfg = sub.add_parser("config", help="show or change settings")
     cfg.add_argument("--poll-interval", type=int, help="seconds between Drive checks")
-    cfg.add_argument("--max-transfers", type=int, help="parallel downloads during pull")
+    cfg.add_argument("--max-transfers", type=int, help="uploads/downloads at the same time")
     cfg.add_argument("--json", action="store_true", help="print all settings as JSON")
     cfg.add_argument("--prefer-newer-on-rebuild", choices=["on", "off"],
                      help="when rebuilding sync state, upload newer local files as new versions")

@@ -36,6 +36,7 @@ MAX_DELAY_S = 15.0  # ...but never wait longer than this while events keep comin
 FULL_SCAN_S = 600.0  # periodic safety-net scan (inotify can drop events)
 FULL_SCAN_NO_WATCH_S = 60.0  # when inotify isn't available
 MAX_BACKOFF_S = 300.0
+TRANSFER_BATCH = 200  # transfers a local pass starts before coming back to the loop
 PROBE_MIN_S = 15.0  # while offline: first reconnection attempt…
 PROBE_MAX_S = 60.0  # …backing off to this
 
@@ -161,6 +162,8 @@ class Daemon:
 
     def _wire(self, engine: SyncEngine) -> None:
         root = str(engine.root)
+        # Big uploads go in batches so Drive polling, Pause etc. keep working.
+        engine.batch_limit = TRANSFER_BATCH
 
         def changed(rels: list[str]) -> None:
             paths = [root if not r else f"{root}/{r}" for r in rels]

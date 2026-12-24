@@ -344,6 +344,16 @@ def write_stub(f: dict, dest: Path) -> os.stat_result:
 
 def download_file(client: DriveLike, f: dict, dest: Path, tmp: Path) -> os.stat_result:
     """Download f to dest atomically via tmp/, verifying MD5 and setting mtime."""
+    part = fetch_part(client, f, tmp)
+    try:
+        return place_part(part, f, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def fetch_part(client: DriveLike, f: dict, tmp: Path) -> Path:
+    """Download f into tmp/ and verify its MD5; returns the part file. (The slow
+    half of download_file: safe to run on a worker thread.)"""
     tmp.mkdir(parents=True, exist_ok=True)
     part = tmp / f"{f['id']}.part"
     try:
@@ -351,13 +361,19 @@ def download_file(client: DriveLike, f: dict, dest: Path, tmp: Path) -> os.stat_
         expected = f.get("md5Checksum")
         if expected and md5_file(part) != expected:
             raise PullError("checksum mismatch after download")
-        if f.get("modifiedTime"):
-            ts = rfc3339_to_ts(f["modifiedTime"])
-            os.utime(part, (ts, ts))
-        os.replace(part, dest)
-        return dest.stat()
-    finally:
+        return part
+    except BaseException:
         part.unlink(missing_ok=True)
+        raise
+
+
+def place_part(part: Path, f: dict, dest: Path) -> os.stat_result:
+    """Give a fetched part Drive's modified time and move it into place."""
+    if f.get("modifiedTime"):
+        ts = rfc3339_to_ts(f["modifiedTime"])
+        os.utime(part, (ts, ts))
+    os.replace(part, dest)
+    return dest.stat()
 
 
 def _write_stub(f: dict, dest: Path, rel: str, db: StateDB, dry_run: bool) -> None:

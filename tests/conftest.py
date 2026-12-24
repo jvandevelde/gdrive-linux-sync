@@ -23,6 +23,25 @@ from gdrivesync.state import StateDB
 API = DBusAddress(OBJECT_PATH, bus_name=BUS_NAME, interface=INTERFACE)
 
 
+def pytest_addoption(parser):
+    parser.addoption("--transfers", type=int, default=1,
+                     help="parallel transfers for every SyncEngine the tests create "
+                          "(run the suite with 1 and with 4)")
+
+
+@pytest.fixture(autouse=True)
+def _transfers(request, monkeypatch):
+    n = request.config.getoption("--transfers")
+    if n == 1:
+        return
+    orig = SyncEngine.__init__
+
+    def init(self, *args, max_transfers=None, **kw):
+        orig(self, *args, max_transfers=max_transfers or n, **kw)
+
+    monkeypatch.setattr(SyncEngine, "__init__", init)
+
+
 def wait_for(cond, timeout=10.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:

@@ -100,7 +100,7 @@ working on one folder at the same time. Dashed lines are planned.
 
    Conflict: keep remote as the canonical name, rename local to
    `name (conflicted copy YYYY-MM-DD HHMM).ext` and upload it.
-7. **Transfer queue** — bounded worker pool (default 4); downloads to a temp
+7. **Transfer queue** — bounded worker pool (default 4, see *Parallel transfers*); downloads to a temp
    file in `<sync root>/.gdrivesync-tmp/` then atomic `rename`; uploads use
    resumable sessions for files > 5 MB.
 
@@ -434,9 +434,37 @@ now takes ~25 ms.
   inotify runs out of watches for new folders), the service logs it and falls back
   to a full scan every 60 s.
 
+### Parallel transfers
+
+Per-item handlers that transfer content (`_local_new_file`, `_local_modified`,
+`_apply_remote_one` → `_remote_new` / `_remote_changed`, and the `_fx_download` /
+`_fx_upload_new` / `_fx_update_content` effects) are **generators** run by
+`tasks.Tasks`. They execute on the sync thread — decisions, DB writes, local
+renames and the oplog stay single-threaded — and `yield` a callable for each slow
+step (hashing, `find_children` / `get_file`, the transfer itself), which runs on a
+pool of `max_transfers` workers (default 4, `gdrivesync config --max-transfers`).
+The result is sent back into the generator on the sync thread. Downloads are
+fetched and MD5-checked on the worker into `.gdrivesync-tmp/` and moved into place
+on the sync thread.
+
+- **Barrier.** Every structural effect (`_fx_move_local`, `_fx_trash_local`,
+  `_fx_delete_local`, `_fx_move_remote`, `_fx_trash_remote`) first waits for all
+  transfers in flight, so e.g. a folder renamed on Drive in the same batch as a
+  new file inside it is only moved after that file has landed.
+- **Name reservation.** Paths of downloads in flight count as taken when naming
+  new items, so two same-named Drive files in one batch still get distinct names.
+- Each pass waits for everything it started before returning (the feed position
+  is saved only after that). `NetworkError` / `AuthExpired` from any item stops
+  new work; the pass drains what's in flight, then raises.
+- **Batches.** The service sets `batch_limit = 200`: a local pass starts at most
+  200 uploads (or spends 60 s starting them), reports the rest as deferred and is
+  called again right away, so Drive polling and Pause keep working during a huge
+  first upload. The CLI's `sync` has no limit.
+- Dry runs (and `max_transfers = 1`) run every step inline, in order. The test
+  suite can be run with `--transfers 4` to exercise everything in parallel.
+
 ### Known limitations / later hardening
 
-- Transfers run one at a time in the service (only the initial pull is parallel).
 - Deleting a folder locally trashes the whole Drive folder, even if something in
   it was edited on Drive meanwhile (recoverable from Drive's trash).
 - A tiny race window remains between "local file unchanged?" and overwriting it.

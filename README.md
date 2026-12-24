@@ -123,7 +123,7 @@ service restarted; the window offers a button for that.
 | Skip a subfolder (selective sync) | `gdrivesync exclude add ~/Google\ Drive/Videos` — removes the local copy on the next sync (it stays on Drive; waits for any not-yet-uploaded changes inside first). `exclude remove <path>` brings it back, `exclude list` shows them. |
 | Ignore files by pattern | `~/.config/gdrivesync/ignore` (gitignore-style) |
 | How often to check Drive | `gdrivesync config --poll-interval 30` (seconds, default 45) |
-| Parallel downloads in `pull` | `gdrivesync config --max-transfers 8` |
+| Uploads/downloads at the same time | `gdrivesync config --max-transfers 8` (default 4) |
 | Full comparison with Drive | `gdrivesync config --full-check-hours 12` (default 24, `0` = off). Run one now: `gdrivesync sync --full` (add `--dry-run` to preview) |
 
 Everything lives in `~/.config/gdrivesync/settings.json`; restart the service after

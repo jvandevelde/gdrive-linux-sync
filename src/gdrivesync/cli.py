@@ -18,11 +18,11 @@ def _oplog():
     return OpLog(config.OPS_LOG)
 
 
-def _client():
+def _client(refresh: bool = True):
     from gdrivesync import auth
     from gdrivesync.drive import DriveClient
 
-    return DriveClient(auth.load_credentials())
+    return DriveClient(auth.load_credentials(refresh=refresh))
 
 
 class JournalFormatter(logging.Formatter):
@@ -520,7 +520,8 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     settings = config.Settings.load()
     pairs = _selected_pairs(settings, None)
     held = _locks(pairs)  # noqa: F841 — held for the life of the service
-    client, oplog = _client(), _oplog()
+    # Don't refresh the sign-in up front: the service must start without a network.
+    client, oplog = _client(refresh=False), _oplog()
     engines = _engines(settings, pairs, client, oplog)
 
     def rebuild(engine):
@@ -536,11 +537,31 @@ def cmd_daemon(args: argparse.Namespace) -> int:
         logging.getLogger("gdrivesync").error("[%s] corrupted state kept as %s", pair.name, moved)
         return _build_engine(fresh, pair, client, oplog)
 
+    def token_mtime():
+        try:
+            return config.TOKEN_FILE.stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    seen_token = [token_mtime()]
+
+    def reload_auth() -> bool:
+        """After `gdrivesync login` wrote a new token, switch to it."""
+        from gdrivesync import auth
+
+        mtime = token_mtime()
+        if mtime is None or mtime == seen_token[0]:
+            return False
+        seen_token[0] = mtime
+        client.set_credentials(auth.load_credentials(refresh=False))
+        return True
+
     d = Daemon(
         engines,
         poll_interval_s=settings.poll_interval_s,
         full_check_s=settings.full_check_hours * 3600,
         rebuild=rebuild,
+        reload_auth=reload_auth,
     )
     d.install_signal_handlers()
     from gdrivesync.dbus_service import DBusService

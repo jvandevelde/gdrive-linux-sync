@@ -5,7 +5,16 @@ import hashlib
 import threading
 from pathlib import Path
 
-from gdrivesync.drive import FOLDER_MIME, GOOGLE_APPS_PREFIX, InvalidPageToken
+from gdrivesync.drive import (
+    FOLDER_MIME, GOOGLE_APPS_PREFIX, AuthExpired, InvalidPageToken, NetworkError,
+)
+
+# DriveClient methods that talk to Google (fail while offline / signed out).
+_API = {
+    "root_id", "start_page_token", "changes_since", "list_all", "list_trashed",
+    "list_children", "find_children", "get_file", "download", "generate_id",
+    "create_folder", "upload_new", "update_content", "update_metadata", "trash", "about",
+}
 
 
 class FakeDrive:
@@ -24,6 +33,16 @@ class FakeDrive:
         self.feed_calls = 0
         self._n = 0
         self._lock = threading.Lock()
+        self.offline = False  # every API call raises NetworkError
+        self.signed_out = False  # every API call raises AuthExpired
+
+    def __getattribute__(self, name):
+        if name in _API:
+            if object.__getattribute__(self, "offline"):
+                raise NetworkError("can't reach Google Drive (simulated)")
+            if object.__getattribute__(self, "signed_out"):
+                raise AuthExpired("sign-in refused (simulated)")
+        return object.__getattribute__(self, name)
 
     # ------------------------------------------------------------ test helpers
     def _touch(self, fid):

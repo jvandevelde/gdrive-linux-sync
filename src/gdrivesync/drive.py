@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import mimetypes
 import random
+import socket
+import ssl
 import threading
 import time
 from collections.abc import Iterator
@@ -11,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+import httplib2
+from google.auth.exceptions import RefreshError, TransportError
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
@@ -39,6 +43,24 @@ class InvalidPageToken(RuntimeError):
     """Drive rejected our saved change-feed position."""
 
 
+class NetworkError(RuntimeError):
+    """Drive couldn't be reached (no network, DNS failure, timeout). Nothing is
+    wrong with the item being synced; try again once the connection is back."""
+
+
+class AuthExpired(RuntimeError):
+    """Google refused our stored sign-in (revoked, or expired after 7 days in
+    "Testing" mode). Nothing syncs until `gdrivesync login` is run again."""
+
+
+# Failures that mean "can't reach Google", as opposed to e.g. a full disk.
+_NETWORK_ERRORS = (
+    ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError,
+    httplib2.HttpLib2Error, TransportError,
+)
+NETWORK_RETRY_S = 2.0
+
+
 def _q(s: str) -> str:
     """Escape a value for a Drive query string literal."""
     return s.replace("\\", "\\\\").replace("'", "\\'")
@@ -64,7 +86,10 @@ def _should_retry(err: HttpError) -> bool:
 
 
 def with_retry(fn: Callable[[], T], attempts: int = 6) -> T:
-    """Call fn, retrying with exponential backoff + jitter on transient errors."""
+    """Call fn, retrying with exponential backoff + jitter on transient errors.
+    Connection problems get one quick retry, then raise NetworkError; a refused
+    sign-in raises AuthExpired."""
+    network_failures = 0
     for i in range(attempts):
         try:
             return fn()
@@ -72,6 +97,15 @@ def with_retry(fn: Callable[[], T], attempts: int = 6) -> T:
             if i == attempts - 1 or not _should_retry(err):
                 raise
             time.sleep(min(2**i, 32) + random.random())
+        except RefreshError as err:
+            if getattr(err, "retryable", False):
+                raise NetworkError(f"couldn't refresh the Google sign-in: {err}") from err
+            raise AuthExpired(f"Google sign-in is no longer valid: {err}") from err
+        except _NETWORK_ERRORS as err:
+            network_failures += 1
+            if network_failures >= 2:
+                raise NetworkError(f"can't reach Google Drive: {type(err).__name__}: {err}") from err
+            time.sleep(NETWORK_RETRY_S)
     raise AssertionError("unreachable")
 
 
@@ -86,16 +120,22 @@ class DriveClient:
 
     def __init__(self, credentials: Any):
         self._creds = credentials
+        self._creds_gen = 0
         self._local = threading.local()
         self._ids: list[str] = []
         self._ids_lock = threading.Lock()
 
+    def set_credentials(self, credentials: Any) -> None:
+        """Switch to a new sign-in (after `gdrivesync login`) without restarting."""
+        self._creds = credentials
+        self._creds_gen += 1
+
     @property
     def _svc(self) -> Any:
         svc = getattr(self._local, "svc", None)
-        if svc is None:
+        if svc is None or self._local.gen != self._creds_gen:
             svc = build("drive", "v3", credentials=self._creds, cache_discovery=False)
-            self._local.svc = svc
+            self._local.svc, self._local.gen = svc, self._creds_gen
         return svc
 
     # --- account -----------------------------------------------------------

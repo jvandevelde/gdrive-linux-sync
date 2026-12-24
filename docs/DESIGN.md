@@ -147,11 +147,11 @@ transfer; anything that changes state runs on the sync thread via
 | `GetFileStatus(path)` | `s → s` | `synced` / `syncing` / `error` / `conflict` / `ignored` / `""` (not ours / missing) |
 | `GetFileStatuses(paths)` | `as → a{ss}` | batched |
 | `GetDriveLink(path)` | `s → s` | drive.google.com URL (`""` if not on Drive yet) |
-| `GetState()` | `→ s` | JSON: paused, per-pair status/errors/active transfers, recent operations |
+| `GetState()` | `→ s` | JSON: paused, connection (`online` / `offline` / `signed_out`), per-pair status/errors/active transfers, recent operations |
 | `SyncNow()`, `Pause()`, `Resume()` | | |
 | `Exclude(path)` / `Include(path)` | `s → s` | selective sync from the file manager; persisted to settings |
 | signal `StatusChanged(paths)` | `as` | changed paths **and their ancestor folders** (batched every 0.3 s) |
-| signal `StateChanged()` | | paused/resumed |
+| signal `StateChanged()` | | paused/resumed, connection changed |
 
 Status is derived on demand (`status.py`): ignored by rules → `ignored`; in the
 engine's error map → `error`; being transferred (engine `active` set) → `syncing`;
@@ -371,6 +371,31 @@ the local content changed meanwhile we push an update); if the local file is gon
 
 `gdrivesync doctor [--fix]` finds pre-existing duplicates (same folder + name +
 MD5, or same-named empty folders) and trashes the extras.
+
+## Hardening (milestone 5)
+
+### Offline and refused sign-ins
+
+`drive.with_retry` sorts failures into three kinds: Drive errors (`HttpError`,
+retried with backoff when transient, as before); **can't reach Google**
+(connection/DNS/TLS errors, timeouts, `google.auth` `TransportError`, a retryable
+`RefreshError`) → one quick retry, then `NetworkError`; and **sign-in refused**
+(`RefreshError`, e.g. `invalid_grant` after 7 days in "Testing" mode) →
+`AuthExpired`. Local errors such as a full disk are deliberately not "network".
+
+Neither is the item's fault, so the engine's per-item handlers re-raise them
+(`engine.UNREACHABLE`) instead of recording an error: the pass stops, the feed
+position isn't advanced, and everything stays pending ("syncing" in Files).
+The daemon then switches `connection` to `offline` / `signed_out`, logs one line,
+stops all syncing, and probes Drive (`start_page_token`) every 15 s, backing off to
+60 s; Sync Now retries immediately. While signed out it only probes once
+`reload_auth()` reports a new `token.json` (written by `gdrivesync login`), and
+swaps it in with `DriveClient.set_credentials()` — no restart needed. On
+reconnecting it rescans every pair and polls Drive at once. The service loads the
+sign-in without refreshing it (`load_credentials(refresh=False)`), so it also
+starts without a network. The tray shows *Can't reach Google Drive* /
+*Sign in to Google Drive again* (the latter clickable → Settings → Account, plus
+one notification).
 
 ### Known limitations / later hardening
 

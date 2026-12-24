@@ -40,12 +40,16 @@ def login() -> Credentials:
     return creds
 
 
-def load_credentials() -> Credentials:
-    """Load stored credentials, refreshing if expired."""
+def load_credentials(refresh: bool = True) -> Credentials:
+    """Load stored credentials, refreshing if expired. With refresh=False (the
+    service) an expired access token is returned as is: it's refreshed on the
+    first request, so starting without a network connection works."""
     if not config.TOKEN_FILE.exists():
         raise AuthError("Not logged in. Run `gdrivesync login`.")
     creds = Credentials.from_authorized_user_file(str(config.TOKEN_FILE), SCOPES)
     if not creds.valid:
+        if creds.expired and creds.refresh_token and not refresh:
+            return creds
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
             _save(creds)

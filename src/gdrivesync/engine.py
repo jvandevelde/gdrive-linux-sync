@@ -30,7 +30,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gdrivesync.config import BUILTIN_IGNORES, TMP_DIRNAME
-from gdrivesync.drive import FOLDER_MIME, SHORTCUT_MIME, InvalidPageToken, is_google_doc
+from gdrivesync.drive import (
+    FOLDER_MIME, SHORTCUT_MIME, AuthExpired, InvalidPageToken, NetworkError, is_google_doc,
+)
 from gdrivesync.localfs import IgnoreRules, is_dir_stat, scan, trash_local
 from gdrivesync.oplog import OpLog
 from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, to_local, to_remote
@@ -56,6 +58,9 @@ EXCLUDED_KEY = "excluded_paths"  # {folder_id: local rel path it would occupy}
 FULL_CHECK_KEY = "last_full_check"  # unix time of the last full comparison with Drive
 FEED_RESET_KEY = "last_feed_reset"  # unix time we last recovered from a rejected position
 FEED_RESET_COOLDOWN_S = 600
+# Not a problem with the item: stop the pass, leave everything pending, and let
+# the daemon wait for the connection / a new sign-in.
+UNREACHABLE = (NetworkError, AuthExpired)
 
 
 class SyncError(RuntimeError):
@@ -497,6 +502,8 @@ class SyncEngine:
     def _apply_remote_safely(self, fid: str, f: dict | None, failed: list[str]) -> None:
         try:
             self._apply_remote_one(fid, f)
+        except UNREACHABLE:
+            raise
         except Exception as e:  # noqa: BLE001 — keep going, retry later
             self._fail(self._rel_for_error(fid, f), e)
             failed.append(fid)
@@ -837,6 +844,8 @@ class SyncEngine:
         try:
             fn(*args)
             self._ok(rel)
+        except UNREACHABLE:
+            raise
         except Exception as e:  # noqa: BLE001 — per-item; retried next pass
             self._fail(rel, e)
 
@@ -870,6 +879,8 @@ class SyncEngine:
                     self._local_move(match, rel)
                     del missing[old_rel]
                     continue
+                except UNREACHABLE:
+                    raise
                 except Exception as e:  # noqa: BLE001
                     self._fail(rel, e)
             remaining.append(rel)

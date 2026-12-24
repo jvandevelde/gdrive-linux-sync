@@ -24,8 +24,8 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from gdrivesync.config import TMP_DIRNAME
-from gdrivesync.drive import InvalidPageToken
-from gdrivesync.engine import FULL_CHECK_KEY, SyncEngine
+from gdrivesync.drive import AuthExpired, InvalidPageToken
+from gdrivesync.engine import FULL_CHECK_KEY, UNREACHABLE, SyncEngine
 from gdrivesync.state import is_corruption
 
 log = logging.getLogger("gdrivesync.daemon")
@@ -35,6 +35,10 @@ MAX_DELAY_S = 15.0  # ...but never wait longer than this while events keep comin
 FULL_SCAN_S = 600.0  # periodic safety-net scan (inotify can drop events)
 FULL_SCAN_NO_WATCH_S = 60.0  # when inotify isn't available
 MAX_BACKOFF_S = 300.0
+PROBE_MIN_S = 15.0  # while offline: first reconnection attempt…
+PROBE_MAX_S = 60.0  # …backing off to this
+
+ONLINE, OFFLINE, SIGNED_OUT = "online", "offline", "signed_out"
 
 
 class _Handler(FileSystemEventHandler):
@@ -94,11 +98,16 @@ class Daemon:
         full_check_s: float = 24 * 3600,
         watch: bool = True,
         rebuild=None,
+        reload_auth=None,
     ):
         """``rebuild(engine) -> engine`` is called when a pair's state DB turns
         out to be corrupt while running; it should quarantine the DB and return
-        a freshly rebuilt engine for the same pair."""
+        a freshly rebuilt engine for the same pair.
+
+        ``reload_auth() -> bool`` is called while signed out; it should switch the
+        client to a newer stored sign-in and return True if there was one."""
         self.rebuild = rebuild
+        self.reload_auth = reload_auth
         if isinstance(engines, SyncEngine):
             engines = [engines]
         if not engines:
@@ -113,8 +122,16 @@ class Daemon:
         self._observer: Observer | None = None
         self.paused = False
         self._poll_now = False
+        # ONLINE, OFFLINE (Drive unreachable) or SIGNED_OUT (sign-in refused).
+        # While not online nothing is synced; changes wait until it's back.
+        self.connection = ONLINE
+        self.connection_error = ""
+        self._next_probe = 0.0
+        self._probe_delay = PROBE_MIN_S
         # Called with absolute paths whose sync status may have changed (D-Bus).
         self.status_listeners: list = []
+        # Called with no arguments when paused/connection state changes (D-Bus).
+        self.state_listeners: list = []
         for slot in self.slots:
             self._wire(slot.engine)
 
@@ -147,6 +164,7 @@ class Daemon:
             for slot in self._active():
                 slot.first_dirty, slot.last_event = now, now - DEBOUNCE_S
             self._poll_now = True
+            self._next_probe, self._probe_delay = now, PROBE_MIN_S  # if offline: retry now
         self.call_soon(go)
 
     def slot_for(self, pair_name: str) -> "_Slot | None":
@@ -176,9 +194,63 @@ class Daemon:
             self._observer = None
             return False
 
+    # ---------------------------------------------------------------- connection
+    def _notify_state(self) -> None:
+        for fn in list(self.state_listeners):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                log.exception("state listener failed")
+
+    def _unreachable(self, e: Exception) -> None:
+        """Drive can't be reached or refused our sign-in: stop syncing until it's back."""
+        state = SIGNED_OUT if isinstance(e, AuthExpired) else OFFLINE
+        self.connection_error = str(e)
+        if self.connection == state:
+            return
+        was_online = self.connection == ONLINE
+        self.connection = state
+        if state == SIGNED_OUT:
+            log.error("%s. Sign in again: gdrivesync login (syncing resumes by itself)", e)
+        else:
+            log.warning("Offline (%s); changes will sync when the connection is back", e)
+        if was_online:
+            self._probe_delay = PROBE_MIN_S
+            self._next_probe = time.monotonic() + self._probe_delay
+        self._notify_state()
+
+    def _probe(self, now: float) -> None:
+        """While offline / signed out: try Drive again, backing off."""
+        self._next_probe = now + self._probe_delay
+        self._probe_delay = min(PROBE_MAX_S, self._probe_delay * 2)
+        if self.connection == SIGNED_OUT:
+            try:
+                if self.reload_auth is None or not self.reload_auth():
+                    return  # same refused sign-in; wait for `gdrivesync login`
+            except Exception as e:  # noqa: BLE001
+                log.warning("couldn't load the new sign-in: %s", e)
+                return
+        try:
+            self.client.start_page_token()
+        except UNREACHABLE as e:
+            self._unreachable(e)
+            return
+        except Exception:  # noqa: BLE001 — Drive answered: we're connected
+            pass
+        log.info("Connected to Google Drive again; catching up")
+        self.connection, self.connection_error = ONLINE, ""
+        self._probe_delay = PROBE_MIN_S
+        for slot in self._active():
+            slot.first_dirty, slot.last_event = now, now - DEBOUNCE_S
+        self._poll_now = True
+        self._notify_state()
+
     def _safe(self, what: str, fn, *args, slot: "_Slot | None" = None):
         try:
             return fn(*args)
+        except UNREACHABLE as e:
+            self._unreachable(e)
+            return None
         except Exception as e:  # noqa: BLE001 — keep the service alive
             if slot is not None and is_corruption(e):
                 self._handle_corruption(slot, e)
@@ -213,9 +285,13 @@ class Daemon:
     def _local(self, slot: _Slot, now: float) -> None:
         eng = slot.engine
         slot.first_dirty = slot.last_event = None
-        for src, dest in slot.moves:
+        while slot.moves and self.connection == ONLINE:
+            src, dest = slot.moves[0]
             self._safe(f"[{self._label(eng)}] move", eng.local_move_event, src, dest, slot=slot)
-        slot.moves.clear()
+            if self.connection == ONLINE:
+                slot.moves.pop(0)
+        if self.connection != ONLINE:
+            return  # everything stays pending; reconnecting rescans
         stats = self._safe(f"[{self._label(eng)}] local sync", eng.local_pass, slot=slot)
         if stats and stats.changed:
             log.info("[%s] local: %s", self._label(eng), _summary(stats))
@@ -235,6 +311,9 @@ class Daemon:
                 continue
             try:
                 changes, new_token = self.client.changes_since(token)
+            except UNREACHABLE as e:
+                self._unreachable(e)
+                return False
             except InvalidPageToken as e:
                 # Detected a rejected feed position: recover each affected pair.
                 for slot in slots:
@@ -258,6 +337,8 @@ class Daemon:
                 eng = slot.engine
                 stats = self._safe(f"[{self._label(eng)}] remote sync", eng.apply_changes,
                                    changes, new_token, slot=slot)
+                if self.connection != ONLINE:
+                    return False
                 if stats is None:
                     ok = False
                 elif stats.changed:
@@ -319,6 +400,8 @@ class Daemon:
                 deadlines = [next_remote, next_full] + [
                     d for d in (s.deadline() for s in self.slots) if d is not None
                 ]
+                if self.connection != ONLINE:
+                    deadlines = [self._next_probe]
                 timeout = max(0.0, min(min(deadlines) - now, 1.0))
                 try:
                     item = self.q.get(timeout=timeout)
@@ -341,6 +424,10 @@ class Daemon:
                 if self.paused:
                     continue
                 now = time.monotonic()
+                if self.connection != ONLINE:
+                    if now >= self._next_probe:
+                        self._probe(now)
+                    continue
 
                 for slot in self._active():
                     if slot.due(now):
@@ -353,6 +440,8 @@ class Daemon:
                     if self.poll_remote():
                         remote_failures = 0
                         delay = self.poll_interval_s
+                    elif self.connection != ONLINE:
+                        delay = 0.0  # polled again right after reconnecting
                     else:
                         remote_failures += 1
                         delay = min(MAX_BACKOFF_S, 15.0 * 2 ** (remote_failures - 1))

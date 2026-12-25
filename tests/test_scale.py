@@ -103,7 +103,7 @@ def test_100k_files(tmp_path):
     root = tmp_path / "Drive"
     db = StateDB(tmp_path / "s.db")
     t0 = time.monotonic()
-    pull(drive, db, root, log=lambda m: None)
+    assert pull(drive, db, root, log=lambda m: None).errors == []
     t_pull = time.monotonic() - t0
     eng = SyncEngine(drive, db, root, settle_s=0)
 

@@ -362,8 +362,10 @@ def fetch_part(client: DriveLike, f: dict, tmp: Path) -> Path:
     drops, so the next attempt only fetches the rest."""
     tmp.mkdir(parents=True, exist_ok=True)
     rev = f.get("headRevisionId")
-    part = tmp / (f"{f['id']}-{_safe(rev)}.part" if rev else f"{f['id']}.part")
-    for old in tmp.glob(f"{glob.escape(f['id'])}*.part"):
+    # "." can't appear in a Drive id or a _safe() revision, so "<id>.*.part"
+    # only matches this file's parts — never those of an id it's a prefix of.
+    part = tmp / (f"{f['id']}.{_safe(rev)}.part" if rev else f"{f['id']}.part")
+    for old in [tmp / f"{f['id']}.part", *tmp.glob(f"{glob.escape(f['id'])}.*.part")]:
         if old != part:
             old.unlink(missing_ok=True)  # an earlier revision's leftovers
     try:

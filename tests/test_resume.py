@@ -15,7 +15,7 @@ from gdrivesync import drive as drive_mod
 from gdrivesync import engine as engine_mod
 from gdrivesync.drive import DriveClient, NetworkError
 from gdrivesync.engine import SyncEngine
-from gdrivesync.pull import clean_tmp, pull
+from gdrivesync.pull import clean_tmp, fetch_part, pull
 from gdrivesync.state import StateDB
 
 
@@ -168,7 +168,7 @@ def test_engine_resumes_an_interrupted_download(env):
     drive.interrupt_downloads.add(f["id"])
     with pytest.raises(NetworkError):
         eng.remote_pass()
-    assert list((root / ".gdrivesync-tmp").glob(f"{f['id']}-*.part"))
+    assert list((root / ".gdrivesync-tmp").glob(f"{f['id']}.*.part"))
     assert not (root / "big.bin").exists() and eng.errors == {}
     eng.remote_pass()
     assert (root / "big.bin").read_bytes() == data
@@ -186,6 +186,16 @@ def test_new_revision_discards_the_old_part(env):
     eng.remote_pass()
     assert (root / "doc.txt").read_bytes() == b"version two" * 50
     assert len(list((root / ".gdrivesync-tmp").glob("*.part"))) == 0
+
+
+def test_parts_of_other_files_are_left_alone(tmp_path):
+    drive = FakeDrive()
+    f6 = drive.add("a", data=b"a", id="id6")
+    f64 = drive.add("b", data=b"b", id="id6-4")  # an id that starts with the other
+    other = tmp_path / f"id6-4.{f64['headRevisionId']}.part"
+    other.write_bytes(b"in progress")
+    fetch_part(drive, f6, tmp_path)
+    assert other.read_bytes() == b"in progress"
 
 
 def test_clean_tmp_only_removes_old_leftovers(tmp_path):

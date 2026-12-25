@@ -465,7 +465,7 @@ on the sync thread.
 
 ### Resuming interrupted transfers
 
-- **Downloads** go to `.gdrivesync-tmp/<id>-<headRevisionId>.part`. If the
+- **Downloads** go to `.gdrivesync-tmp/<id>.<headRevisionId>.part`. If the
   connection drops (`NetworkError` / `AuthExpired`, or Ctrl+C during `pull`) the
   part is kept; the next attempt opens it for appending and starts the Range
   requests at its size (`MediaIoBaseDownload._progress`). The MD5 check at the

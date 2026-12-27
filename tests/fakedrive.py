@@ -5,7 +5,16 @@ import hashlib
 import threading
 from pathlib import Path
 
-from gdrivesync.drive import FOLDER_MIME, GOOGLE_APPS_PREFIX, InvalidPageToken
+from gdrivesync.drive import (
+    FOLDER_MIME, GOOGLE_APPS_PREFIX, AuthExpired, InvalidPageToken, NetworkError,
+)
+
+# DriveClient methods that talk to Google (fail while offline / signed out).
+_API = {
+    "root_id", "start_page_token", "changes_since", "list_all", "list_trashed",
+    "list_children", "find_children", "get_file", "download", "generate_id",
+    "create_folder", "upload_new", "update_content", "update_metadata", "trash", "about",
+}
 
 
 class FakeDrive:
@@ -24,6 +33,18 @@ class FakeDrive:
         self.feed_calls = 0
         self._n = 0
         self._lock = threading.Lock()
+        self.interrupt_downloads: set[str] = set()  # ids whose next download fails halfway
+        self.downloaded_bytes = 0
+        self.offline = False  # every API call raises NetworkError
+        self.signed_out = False  # every API call raises AuthExpired
+
+    def __getattribute__(self, name):
+        if name in _API:
+            if object.__getattribute__(self, "offline"):
+                raise NetworkError("can't reach Google Drive (simulated)")
+            if object.__getattribute__(self, "signed_out"):
+                raise AuthExpired("sign-in refused (simulated)")
+        return object.__getattribute__(self, name)
 
     # ------------------------------------------------------------ test helpers
     def _touch(self, fid):
@@ -160,7 +181,18 @@ class FakeDrive:
 
     def download(self, fid, dest: Path):
         self.downloads.append(fid)
-        dest.write_bytes(b"garbage" if fid in self.corrupt else self.content[fid])
+        data = b"garbage" if fid in self.corrupt else self.content[fid]
+        have = dest.stat().st_size if dest.exists() else 0  # resume, like DriveClient
+        if fid in self.interrupt_downloads:  # connection drops halfway
+            self.interrupt_downloads.discard(fid)
+            half = data[have:][: max(1, (len(data) - have) // 2)]
+            with open(dest, "ab") as fh:
+                fh.write(half)
+            self.downloaded_bytes += len(half)
+            raise NetworkError("connection dropped mid-download (simulated)")
+        with open(dest, "ab" if have else "wb") as fh:
+            fh.write(data[have:])
+        self.downloaded_bytes += len(data) - have
 
     def generate_id(self):
         self._gen += 1
@@ -181,7 +213,7 @@ class FakeDrive:
         extra = {"id": file_id} if file_id else {}
         return self._create(name, file_id, lambda: self.add(name, parent_id, FOLDER_MIME, **extra))
 
-    def upload_new(self, path, name, parent_id, mtime=None, file_id=None):
+    def upload_new(self, path, name, parent_id, mtime=None, file_id=None, resume_dir=None):
         extra = {"id": file_id} if file_id else {}
 
         def make():
@@ -190,7 +222,7 @@ class FakeDrive:
 
         return self._create(name, file_id, make)
 
-    def update_content(self, fid, path, mtime=None):
+    def update_content(self, fid, path, mtime=None, resume_dir=None):
         f = self.files[fid]
         self.uploads.append(f["name"])
         self.set_content(f, Path(path).read_bytes())

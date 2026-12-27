@@ -7,11 +7,13 @@ differs from the remote is never overwritten — it's kept as a conflicted copy.
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
 import posixpath
 import shutil
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,7 +23,9 @@ from pathlib import Path
 from typing import Protocol
 
 from gdrivesync.config import BUILTIN_IGNORES, TMP_DIRNAME
-from gdrivesync.drive import FOLDER_MIME, SHORTCUT_MIME, is_google_doc
+from gdrivesync.drive import (
+    FOLDER_MIME, SHORTCUT_MIME, AuthExpired, NetworkError, is_google_doc,
+)
 from gdrivesync.localfs import IgnoreRules, is_dir_stat, scan, trash_local
 from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, to_local, to_remote
 from gdrivesync.state import Item, StateDB
@@ -232,8 +236,8 @@ def pull(
     tmp = root / TMP_DIRNAME
     if not dry_run:
         root.mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(tmp, ignore_errors=True)  # leftovers from an interrupted run
-        tmp.mkdir()
+        clean_tmp(tmp)  # keeps recent partial downloads of an interrupted run
+        tmp.mkdir(exist_ok=True)
         db.set("sync_root", str(root))
         db.set("root_id", root_id)
 
@@ -305,9 +309,8 @@ def pull(
             db.delete(item.file_id)
             res.forgotten += 1
 
-    shutil.rmtree(tmp, ignore_errors=True)
-
     if not res.errors:
+        shutil.rmtree(tmp, ignore_errors=True)
         db.page_token = page_token
     return res
 
@@ -344,20 +347,72 @@ def write_stub(f: dict, dest: Path) -> os.stat_result:
 
 def download_file(client: DriveLike, f: dict, dest: Path, tmp: Path) -> os.stat_result:
     """Download f to dest atomically via tmp/, verifying MD5 and setting mtime."""
+    part = fetch_part(client, f, tmp)
+    try:
+        return place_part(part, f, dest)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def fetch_part(client: DriveLike, f: dict, tmp: Path) -> Path:
+    """Download f into tmp/ and verify its MD5; returns the part file. (The slow
+    half of download_file: safe to run on a worker thread.)
+
+    The part is named after the file's revision and kept if the connection
+    drops, so the next attempt only fetches the rest."""
     tmp.mkdir(parents=True, exist_ok=True)
-    part = tmp / f"{f['id']}.part"
+    rev = f.get("headRevisionId")
+    # "." can't appear in a Drive id or a _safe() revision, so "<id>.*.part"
+    # only matches this file's parts — never those of an id it's a prefix of.
+    part = tmp / (f"{f['id']}.{_safe(rev)}.part" if rev else f"{f['id']}.part")
+    for old in [tmp / f"{f['id']}.part", *tmp.glob(f"{glob.escape(f['id'])}.*.part")]:
+        if old != part:
+            old.unlink(missing_ok=True)  # an earlier revision's leftovers
     try:
         client.download(f["id"], part)
         expected = f.get("md5Checksum")
         if expected and md5_file(part) != expected:
             raise PullError("checksum mismatch after download")
-        if f.get("modifiedTime"):
-            ts = rfc3339_to_ts(f["modifiedTime"])
-            os.utime(part, (ts, ts))
-        os.replace(part, dest)
-        return dest.stat()
-    finally:
+        return part
+    except (NetworkError, AuthExpired, KeyboardInterrupt):
+        if not rev:
+            part.unlink(missing_ok=True)
+        raise
+    except BaseException:
         part.unlink(missing_ok=True)
+        raise
+
+
+def _safe(rev: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in rev)
+
+
+STALE_TMP_S = 7 * 24 * 3600
+
+
+def clean_tmp(tmp: Path, max_age_s: float = STALE_TMP_S) -> None:
+    """Remove leftovers older than a week from tmp/ (interrupted downloads and
+    upload sessions; Drive forgets upload sessions after about a week too)."""
+    try:
+        entries = list(tmp.iterdir())
+    except FileNotFoundError:
+        return
+    cutoff = time.time() - max_age_s
+    for e in entries:
+        try:
+            if e.lstat().st_mtime < cutoff:
+                shutil.rmtree(e) if e.is_dir() and not e.is_symlink() else e.unlink()
+        except OSError:
+            pass
+
+
+def place_part(part: Path, f: dict, dest: Path) -> os.stat_result:
+    """Give a fetched part Drive's modified time and move it into place."""
+    if f.get("modifiedTime"):
+        ts = rfc3339_to_ts(f["modifiedTime"])
+        os.utime(part, (ts, ts))
+    os.replace(part, dest)
+    return dest.stat()
 
 
 def _write_stub(f: dict, dest: Path, rel: str, db: StateDB, dry_run: bool) -> None:

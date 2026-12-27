@@ -88,6 +88,7 @@ class DBusService:
         self._thread = threading.Thread(target=self._run, name="dbus", daemon=True)
         self._emitter = DBusAddress(OBJECT_PATH, interface=INTERFACE)
         daemon.status_listeners.append(self._on_status_changed)
+        daemon.state_listeners.append(self.notify_state_changed)
 
     # ---------------------------------------------------------------- lifecycle
     def start(self, timeout: float = 5.0) -> bool:
@@ -227,7 +228,13 @@ class DBusService:
                 "active": sorted(eng.active)[:50],
             })
         recent.sort(key=lambda e: e.get("ts", ""))
-        state = {"paused": self.daemon.paused, "pairs": pairs, "recent": recent[-20:]}
+        state = {
+            "paused": self.daemon.paused,
+            "connection": self.daemon.connection,  # online | offline | signed_out
+            "connection_error": self.daemon.connection_error,
+            "pairs": pairs,
+            "recent": recent[-20:],
+        }
         return "s", (json.dumps(state),)
 
     def _m_SyncNow(self):

@@ -67,9 +67,20 @@ assert tray.items["status"].get_sensitive()  # clickable → the log, problems o
 tray.items["status"].activate()
 wait(lambda: called("cli", "settings", "--page", "log", "--problems"), what="problems log")
 
-# service gone → offline icon, "Start syncing" item, and a notification
-tray.apply(None)
+# signed out → clickable status line that opens the Account page
+tray.apply(dict(state, connection="signed_out"))
+assert tray.summary.state == "signed_out" and tray.indicator.get_icon() == "dialog-password-symbolic"
+tray.items["status"].activate()
+wait(lambda: called("cli", "settings", "--page", "account"), what="account page")
+
+# no network → offline icon
+tray.apply(dict(state, connection="offline"))
 assert tray.indicator.get_icon() == "network-offline-symbolic"
+assert labels()[0] == "Can't reach Google Drive"
+
+# service gone → stopped icon, "Start syncing" item, and a notification
+tray.apply(None)
+assert tray.indicator.get_icon() == "action-unavailable-symbolic"
 assert labels()[0] == "Sync service isn't running" and "Start syncing" in labels()
 tray.items["start"].activate()
 wait(lambda: called("systemctl", "--user", "start", "gdrivesync.service"), what="start service")

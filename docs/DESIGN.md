@@ -100,7 +100,7 @@ working on one folder at the same time. Dashed lines are planned.
 
    Conflict: keep remote as the canonical name, rename local to
    `name (conflicted copy YYYY-MM-DD HHMM).ext` and upload it.
-7. **Transfer queue** — bounded worker pool (default 4); downloads to a temp
+7. **Transfer queue** — bounded worker pool (default 4, see *Parallel transfers*); downloads to a temp
    file in `<sync root>/.gdrivesync-tmp/` then atomic `rename`; uploads use
    resumable sessions for files > 5 MB.
 
@@ -147,11 +147,11 @@ transfer; anything that changes state runs on the sync thread via
 | `GetFileStatus(path)` | `s → s` | `synced` / `syncing` / `error` / `conflict` / `ignored` / `""` (not ours / missing) |
 | `GetFileStatuses(paths)` | `as → a{ss}` | batched |
 | `GetDriveLink(path)` | `s → s` | drive.google.com URL (`""` if not on Drive yet) |
-| `GetState()` | `→ s` | JSON: paused, per-pair status/errors/active transfers, recent operations |
+| `GetState()` | `→ s` | JSON: paused, connection (`online` / `offline` / `signed_out`), per-pair status/errors/active transfers, recent operations |
 | `SyncNow()`, `Pause()`, `Resume()` | | |
 | `Exclude(path)` / `Include(path)` | `s → s` | selective sync from the file manager; persisted to settings |
 | signal `StatusChanged(paths)` | `as` | changed paths **and their ancestor folders** (batched every 0.3 s) |
-| signal `StateChanged()` | | paused/resumed |
+| signal `StateChanged()` | | paused/resumed, connection changed |
 
 Status is derived on demand (`status.py`): ignored by rules → `ignored`; in the
 engine's error map → `error`; being transferred (engine `active` set) → `syncing`;
@@ -257,7 +257,8 @@ docs/
 - `daemon.py` runs everything on one thread; the watchdog thread only enqueues.
   Local events are debounced (2 s quiet, max 15 s). Watcher rename events are
   applied directly so renaming a big folder is one API call; a full scan runs
-  every 10 min as a safety net (every 60 s if inotify is unavailable). Remote
+  every 10 min as a safety net (every 60 s if inotify is unavailable); other passes
+  only look at the folders that changed (see *Large trees*). Remote
   polling backs off exponentially on errors.
 - Remote items that fail to apply are stored in `kv.remote_retry_ids` and
   re-fetched next pass, so the change-feed position can always advance.
@@ -372,9 +373,131 @@ the local content changed meanwhile we push an update); if the local file is gon
 `gdrivesync doctor [--fix]` finds pre-existing duplicates (same folder + name +
 MD5, or same-named empty folders) and trashes the extras.
 
+## Hardening (milestone 5)
+
+### Offline and refused sign-ins
+
+`drive.with_retry` sorts failures into three kinds: Drive errors (`HttpError`,
+retried with backoff when transient, as before); **can't reach Google**
+(connection/DNS/TLS errors, timeouts, `google.auth` `TransportError`, a retryable
+`RefreshError`) → one quick retry, then `NetworkError`; and **sign-in refused**
+(`RefreshError`, e.g. `invalid_grant` after 7 days in "Testing" mode) →
+`AuthExpired`. Local errors such as a full disk are deliberately not "network".
+
+Neither is the item's fault, so the engine's per-item handlers re-raise them
+(`engine.UNREACHABLE`) instead of recording an error: the pass stops, the feed
+position isn't advanced, and everything stays pending ("syncing" in Files).
+The daemon then switches `connection` to `offline` / `signed_out`, logs one line,
+stops all syncing, and probes Drive (`start_page_token`) every 15 s, backing off to
+60 s; Sync Now retries immediately. While signed out it only probes once
+`reload_auth()` reports a new `token.json` (written by `gdrivesync login`), and
+swaps it in with `DriveClient.set_credentials()` — no restart needed. On
+reconnecting it rescans every pair and polls Drive at once. The service loads the
+sign-in without refreshing it (`load_credentials(refresh=False)`), so it also
+starts without a network. The tray shows *Can't reach Google Drive* /
+*Sign in to Google Drive again* (the latter clickable → Settings → Account, plus
+one notification).
+
+### Rate limits
+
+Every `DriveClient` call goes through one shared `RateLimiter` (two token buckets:
+≈10 requests/s with a burst of 20, and ≈3 writes/s with a burst of 10 for creates,
+uploads, updates and trashes). A 429 or 403 `rateLimitExceeded` /
+`userRateLimitExceeded` answer sets a shared pause (the backoff step, or Drive's
+`Retry-After` if longer) that every thread waits out before its next request, so
+parallel workers back off together; it's logged once per pause.
+
+### Large trees
+
+Measured on 100k files in 1,050 folders (`pytest -m slow tests/test_scale.py`):
+a full local pass dropped from 1.8 s to 1.0 s, and the pass after a local change
+now takes ~25 ms.
+
+- **Scoped local passes.** The watcher reports the folder of every event (and the
+  folder itself for folder events); the daemon collects them per pair and calls
+  `local_pass(scope)`, which scans only those folders' entries — descending only
+  into folders the DB doesn't know (new, so all their contents are new) — and
+  compares them with `db.in_dir()` for each. A tracked folder that vanished or
+  became a file pulls in all its DB descendants, so deletions and moves out of it
+  are seen. A scoped folder that no longer exists is replaced by its nearest
+  existing parent. Interrupted creates outside the scope are left for a full
+  pass. Files still being written are reported in `engine.deferred_dirs` and
+  rescanned once settled. Startup, Sync Now, reconnecting, conflicts the pass
+  created, and the 10-minute safety net still do full passes.
+- **State DB (schema 2).** An indexed virtual column `dir` (the folder part of
+  `rel_path`, computed in SQL) backs `in_dir()`; `descendants()` is a range scan on
+  the `rel_path` index; `PRAGMA synchronous=NORMAL` (safe with WAL). Schema-1 DBs
+  are migrated in place on open.
+- **Ignore rules** are compiled into one regex per kind, and the scan only checks
+  each entry's own name (its parents were already checked).
+- **Watcher health.** If the watchdog observer or one of its threads dies (e.g.
+  inotify runs out of watches for new folders), the service logs it and falls back
+  to a full scan every 60 s.
+
+### Parallel transfers
+
+Per-item handlers that transfer content (`_local_new_file`, `_local_modified`,
+`_apply_remote_one` → `_remote_new` / `_remote_changed`, and the `_fx_download` /
+`_fx_upload_new` / `_fx_update_content` effects) are **generators** run by
+`tasks.Tasks`. They execute on the sync thread — decisions, DB writes, local
+renames and the oplog stay single-threaded — and `yield` a callable for each slow
+step (hashing, `find_children` / `get_file`, the transfer itself), which runs on a
+pool of `max_transfers` workers (default 4, `gdrivesync config --max-transfers`).
+The result is sent back into the generator on the sync thread. Downloads are
+fetched and MD5-checked on the worker into `.gdrivesync-tmp/` and moved into place
+on the sync thread.
+
+- **Barrier.** Every structural effect (`_fx_move_local`, `_fx_trash_local`,
+  `_fx_delete_local`, `_fx_move_remote`, `_fx_trash_remote`) first waits for all
+  transfers in flight, so e.g. a folder renamed on Drive in the same batch as a
+  new file inside it is only moved after that file has landed.
+- **Name reservation.** Paths of downloads in flight count as taken when naming
+  new items, so two same-named Drive files in one batch still get distinct names.
+- Each pass waits for everything it started before returning (the feed position
+  is saved only after that). `NetworkError` / `AuthExpired` from any item stops
+  new work; the pass drains what's in flight, then raises.
+- **Batches.** The service sets `batch_limit = 200`: a local pass starts at most
+  200 uploads (or spends 60 s starting them), reports the rest as deferred and is
+  called again right away, so Drive polling and Pause keep working during a huge
+  first upload. The CLI's `sync` has no limit.
+- Dry runs (and `max_transfers = 1`) run every step inline, in order. The test
+  suite can be run with `--transfers 4` to exercise everything in parallel.
+
+### Resuming interrupted transfers
+
+- **Downloads** go to `.gdrivesync-tmp/<id>.<headRevisionId>.part`. If the
+  connection drops (`NetworkError` / `AuthExpired`, or Ctrl+C during `pull`) the
+  part is kept; the next attempt opens it for appending and starts the Range
+  requests at its size (`MediaIoBaseDownload._progress`). The MD5 check at the
+  end still guards the result; a part from another revision of the same file is
+  deleted first.
+- **Uploads** over 5 MB use resumable sessions. The session URL is saved in
+  `.gdrivesync-tmp/{create|update}-<file id>.upload` together with the local
+  file's size and mtime as soon as Drive hands it out (written by the worker
+  thread, so it lives in a file rather than the DB). A later attempt for the same,
+  unchanged file sets the request's `resumable_uri` and error state, so
+  googleapiclient asks Drive how many bytes it has (`Content-Range: bytes */N`)
+  and continues from there. A changed file, a non-network failure, or an
+  expired session (404/410, it's restarted) discards it. Creates keep their
+  pre-generated id, so a resumed create is still the same file.
+- Leftovers older than a week (Drive forgets upload sessions after about that)
+  are removed when an engine starts and when `pull` starts; `pull` now only
+  wipes its temp folder after a run without errors.
+
+### Packaging
+
+`packaging/build-deb.sh` builds `dist/gdrivesync_<version>_all.deb` with plain
+`dpkg-deb` (no debhelper): the package in `/usr/lib/python3/dist-packages`, a
+`/usr/bin/gdrivesync` launcher on the system Python, the user unit in
+`/usr/lib/systemd/user/` (`ExecStart=/usr/bin/gdrivesync daemon`) and the docs.
+It depends on Ubuntu's own `python3-googleapi`, `python3-google-auth-oauthlib`,
+`python3-watchdog`, `python3-jeepney` and the GTK/libadwaita introspection
+packages, and recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` /
+`prerm` byte-compile / clean up with `py3compile` / `py3clean` when present.
+Desktop integration stays per user (`gdrivesync install-desktop`).
+
 ### Known limitations / later hardening
 
-- Transfers run one at a time in the service (only the initial pull is parallel).
 - Deleting a folder locally trashes the whole Drive folder, even if something in
   it was edited on Drive meanwhile (recoverable from Drive's trash).
 - A tiny race window remains between "local file unchanged?" and overwriting it.
@@ -388,5 +511,5 @@ MD5, or same-named empty folders) and trashes the extras.
 3. ✅ **D-Bus + Nautilus** — status emblems/column, context menu, link-file
    handler, sidebar bookmarks (needs a check on a real desktop).
 4. ✅ **Tray + settings UI.**
-5. **Hardening** — selective sync, large trees (100k+ files), offline/resume,
-   rate limits, `.deb` packaging.
+5. ✅ **Hardening** — selective sync, large trees (100k+ files), offline/resume,
+   rate limits, parallel transfers, `.deb` packaging.

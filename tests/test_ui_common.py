@@ -9,15 +9,16 @@ sys.path.insert(0, str(Path(gdrivesync.__file__).parent / "desktop"))
 import ui_common as ui  # noqa: E402
 
 
-def state(paused=False, errors=None, active=None, recent=None, stopped=False):
-    return {"paused": paused, "recent": recent or [], "pairs": [{
+def state(paused=False, errors=None, active=None, recent=None, stopped=False,
+          connection="online"):
+    return {"paused": paused, "connection": connection, "recent": recent or [], "pairs": [{
         "name": "Main", "local": "/d", "remote": "/", "paused": stopped,
         "errors": errors or {}, "active": active or [],
     }]}
 
 
 def test_summary_states():
-    assert ui.summarize(None).state == "offline"
+    assert ui.summarize(None).state == "stopped"
     assert ui.summarize(state()).label == "Up to date"
     assert ui.summarize(state(active=["a", "b"])).label == "Syncing 2 items…"
     assert ui.summarize(state(errors={"x": "boom"})).label == "1 item couldn't sync"
@@ -26,6 +27,25 @@ def test_summary_states():
     assert paused.state == "paused" and paused.icon == "media-playback-pause-symbolic"
     assert ui.summarize(state(errors={"x": "e"}, active=["y"])).lines == \
         ["Main: 1 error, syncing 1"]
+    offline = ui.summarize(state(connection="offline", active=["a"]))
+    assert offline.state == "offline" and offline.icon == "network-offline-symbolic"
+    signed_out = ui.summarize(state(connection="signed_out", errors={"x": "e"}))
+    assert signed_out.state == "signed_out" and "Sign in" in signed_out.label
+    # a paused service says paused, whatever the connection
+    assert ui.summarize(state(paused=True, connection="offline")).state == "paused"
+
+
+def test_signed_out_notification():
+    t = ui.NotificationTracker()
+    # announced even in the first snapshot (it needs the user to act)…
+    out = t.update(state(connection="signed_out"))
+    assert len(out) == 1 and "Sign in" in out[0][0]
+    # …once
+    assert t.update(state(connection="signed_out")) == []
+    # going offline isn't worth a notification
+    assert t.update(state(connection="offline")) == []
+    assert t.update(state()) == []
+    assert len(t.update(state(connection="signed_out"))) == 1
 
 
 def test_notifications():

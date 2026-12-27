@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import shutil
 import stat
 import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from gdrivesync import config
@@ -27,6 +28,9 @@ class IgnoreRules:
                 continue
             p = p.strip("/") if "/" in p.rstrip("/") else p.rstrip("/")
             (self.anchored if "/" in p else self.component).append(p)
+        # One compiled regex per kind (the scan checks every entry).
+        self._component = _compile(self.component)
+        self._anchored = _compile(self.anchored)
 
     @classmethod
     def load(cls) -> "IgnoreRules":
@@ -37,19 +41,34 @@ class IgnoreRules:
 
     def ignored(self, rel: str) -> bool:
         parts = rel.split("/")
-        for pat in self.component:
-            if any(fnmatch.fnmatchcase(part, pat) for part in parts):
-                return True
-        for pat in self.anchored:
-            for i in range(1, len(parts) + 1):
-                if fnmatch.fnmatchcase("/".join(parts[:i]), pat):
-                    return True
-        return False
+        if any(self._component(part) for part in parts):
+            return True
+        return any(self._anchored("/".join(parts[:i])) for i in range(1, len(parts) + 1))
+
+    def ignored_entry(self, rel: str, name: str) -> bool:
+        """Like ignored(rel), for a scan that has already checked rel's parent
+        folder: only the last component and the full path can newly match."""
+        return bool(self._component(name) or self._anchored(rel))
 
 
-def scan(root: Path, rules: IgnoreRules) -> dict[str, os.stat_result]:
+def _compile(patterns: list[str]):
+    if not patterns:
+        return lambda _s: None
+    return re.compile("|".join(fnmatch.translate(p) for p in patterns)).match
+
+
+def scan(
+    root: Path,
+    rules: IgnoreRules,
+    dirs: Iterable[str] | None = None,
+    descend: Callable[[str], bool] | None = None,
+) -> dict[str, os.stat_result]:
     """Every non-ignored regular file and directory under root, keyed by relative
-    path. Symlinks and special files are skipped."""
+    path. Symlinks and special files are skipped.
+
+    With ``dirs`` (relative folders, "" = root), only the entries directly inside
+    those folders, going deeper only into subfolders for which ``descend(rel)``
+    is true (e.g. new folders, whose contents are all new)."""
     out: dict[str, os.stat_result] = {}
 
     def walk(path: str, prefix: str) -> None:
@@ -59,7 +78,7 @@ def scan(root: Path, rules: IgnoreRules) -> dict[str, os.stat_result]:
             return
         for e in entries:
             rel = prefix + e.name
-            if rules.ignored(rel):
+            if rules.ignored_entry(rel, e.name):
                 continue
             try:
                 st = e.stat(follow_symlinks=False)
@@ -67,11 +86,16 @@ def scan(root: Path, rules: IgnoreRules) -> dict[str, os.stat_result]:
                 continue
             if stat.S_ISDIR(st.st_mode):
                 out[rel] = st
-                walk(e.path, rel + "/")
+                if dirs is None or (descend is not None and descend(rel)):
+                    walk(e.path, rel + "/")
             elif stat.S_ISREG(st.st_mode):
                 out[rel] = st
 
-    walk(str(root), "")
+    if dirs is None:
+        walk(str(root), "")
+    else:
+        for d in dirs:
+            walk(os.path.join(root, d) if d else str(root), d + "/" if d else "")
     return out
 
 

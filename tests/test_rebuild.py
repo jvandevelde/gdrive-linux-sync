@@ -198,7 +198,7 @@ def test_daemon_rebuilds_pair_on_runtime_corruption(tmp_path):
     pull(drive, db, tmp_path / "D", log=lambda m: None)
     eng = SyncEngine(drive, db, tmp_path / "D", settle_s=0, name="D")
 
-    def boom():
+    def boom(*_scope):
         raise sqlite3.DatabaseError("database disk image is malformed")
 
     eng.local_pass = boom

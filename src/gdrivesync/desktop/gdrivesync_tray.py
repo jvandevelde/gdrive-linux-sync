@@ -86,7 +86,7 @@ class Tray:
         s = self.state or {}
         return (
             self.state is None,
-            self.summary.state == "error",
+            self.summary.state,
             bool(s.get("paused")),
             tuple(p["name"] for p in s.get("pairs", [])),
             tuple((e.get("ts"), e.get("path")) for e in s.get("recent", [])[-RECENT_ITEMS:]),
@@ -105,6 +105,9 @@ class Tray:
         if self.summary.state == "error":  # clickable: shows what went wrong
             self.status_item = self._add("status", self.summary.label,
                                          lambda _w: self.open_settings("--page", "log", "--problems"))
+        elif self.summary.state == "signed_out":
+            self.status_item = self._add("status", self.summary.label,
+                                         lambda _w: self.open_settings("--page", "account"))
         else:
             self.status_item = self._add("status", self.summary.label, None, sensitive=False)
         state = self.state

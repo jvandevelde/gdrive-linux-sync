@@ -3,9 +3,10 @@
 Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration.
 Personal project — see [docs/DESIGN.md](docs/DESIGN.md).
 
-**Status:** milestones 1–4 done — two-way sync of one or more folder pairs as a background
-service, Nautilus integration, a top-bar status icon and a settings window. Hardening and
-packaging are next.
+**Status:** milestones 1–5 done — two-way sync of one or more folder pairs as a background
+service, Nautilus integration, a top-bar status icon and a settings window; hardened for
+large trees, flaky networks and expired sign-ins, with parallel and resumable transfers and
+a `.deb` package.
 
 ## Setup
 
@@ -13,7 +14,12 @@ packaging are next.
    enable the **Google Drive API**, configure the OAuth consent screen
    (External, add yourself as a test user), and create an OAuth client of type
    **Desktop app**. Download the JSON to `~/.config/gdrivesync/client_secret.json`.
-2. Install:
+2. Install — either as a `.deb` (uses Ubuntu's own Python libraries):
+   ```sh
+   ./packaging/build-deb.sh                     # → dist/gdrivesync_<version>_all.deb
+   sudo apt install ./dist/gdrivesync_*_all.deb
+   ```
+   …or for development:
    ```sh
    pipx install -e .        # or: python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
    ```
@@ -31,9 +37,11 @@ packaging are next.
    ```
 4. Run it in the background:
    ```sh
+   # pipx install only — the .deb already installed the service:
    mkdir -p ~/.config/systemd/user
    cp packaging/systemd/gdrivesync.service ~/.config/systemd/user/
    systemctl --user daemon-reload
+
    systemctl --user enable --now gdrivesync
    journalctl --user -u gdrivesync -f      # watch what it's doing
    ```
@@ -123,7 +131,7 @@ service restarted; the window offers a button for that.
 | Skip a subfolder (selective sync) | `gdrivesync exclude add ~/Google\ Drive/Videos` — removes the local copy on the next sync (it stays on Drive; waits for any not-yet-uploaded changes inside first). `exclude remove <path>` brings it back, `exclude list` shows them. |
 | Ignore files by pattern | `~/.config/gdrivesync/ignore` (gitignore-style) |
 | How often to check Drive | `gdrivesync config --poll-interval 30` (seconds, default 45) |
-| Parallel downloads in `pull` | `gdrivesync config --max-transfers 8` |
+| Uploads/downloads at the same time | `gdrivesync config --max-transfers 8` (default 4) |
 | Full comparison with Drive | `gdrivesync config --full-check-hours 12` (default 24, `0` = off). Run one now: `gdrivesync sync --full` (add `--dry-run` to preview) |
 
 Everything lives in `~/.config/gdrivesync/settings.json`; restart the service after
@@ -228,7 +236,13 @@ than half (and over 100) of your files vanish at once — run
 (modified in the last few seconds) are uploaded once they settle.
 
 Interrupted uploads (crash, power loss, network drop) are resumed under the same
-Drive file id, so they never leave duplicates. To check for and clean up any
+Drive file id, so they never leave duplicates; big uploads and downloads continue
+from where they stopped instead of starting over.
+
+No network? The status icon says *Can't reach Google Drive*, changes wait, and syncing
+resumes by itself when the connection is back. If Google stops accepting your sign-in
+(e.g. after 7 days in "Testing" mode), it says *Sign in to Google Drive again*: run
+`gdrivesync login` (or Settings → Account) and the service carries on, no restart needed. To check for and clean up any
 duplicates from other causes: `gdrivesync doctor` (add `--fix` to trash them).
 
 Ignored by default: `*.part *.swp *.tmp *~ ~$* .~lock.*# .#* .goutputstream-* .directory`.
@@ -237,5 +251,7 @@ Add your own patterns (gitignore-style) to `~/.config/gdrivesync/ignore`.
 ## Tests
 
 ```sh
-pytest
+pytest                      # or: python3 -m pytest (with Ubuntu's python3-pytest etc.)
+pytest --transfers 4        # the same, with every engine transferring in parallel
+pytest -m slow -s           # 100k-file benchmark
 ```

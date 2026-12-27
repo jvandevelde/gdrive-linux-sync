@@ -30,23 +30,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gdrivesync.config import BUILTIN_IGNORES, TMP_DIRNAME
-from gdrivesync.drive import FOLDER_MIME, SHORTCUT_MIME, InvalidPageToken, is_google_doc
+from gdrivesync.drive import (
+    FOLDER_MIME, SHORTCUT_MIME, AuthExpired, InvalidPageToken, NetworkError, is_google_doc,
+)
 from gdrivesync.localfs import IgnoreRules, is_dir_stat, scan, trash_local
 from gdrivesync.oplog import OpLog
 from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, to_local, to_remote
 from gdrivesync.pull import (
     PullError,
+    clean_tmp,
     conflict_name,
-    download_file,
+    fetch_part,
     list_subtree,
     make_item,
     md5_file,
+    place_part,
     read_stub_id,
     rfc3339_to_ts,
     unchanged_since,
     write_stub,
 )
 from gdrivesync.state import Item, StateDB
+from gdrivesync.tasks import Tasks
 
 log = logging.getLogger("gdrivesync.engine")
 
@@ -56,6 +61,13 @@ EXCLUDED_KEY = "excluded_paths"  # {folder_id: local rel path it would occupy}
 FULL_CHECK_KEY = "last_full_check"  # unix time of the last full comparison with Drive
 FEED_RESET_KEY = "last_feed_reset"  # unix time we last recovered from a rejected position
 FEED_RESET_COOLDOWN_S = 600
+# Not a problem with the item: stop the pass, leave everything pending, and let
+# the daemon wait for the connection / a new sign-in.
+UNREACHABLE = (NetworkError, AuthExpired)
+# A local pass starts at most this many transfers / spends this long starting
+# them before handing back to the daemon (which comes back right away), so a
+# huge first upload doesn't block Drive polling, Pause, etc. (if batch_limit set).
+BATCH_S = 60.0
 
 
 class SyncError(RuntimeError):
@@ -110,6 +122,7 @@ class SyncEngine:
         name: str = "",
         oplog: OpLog | None = None,
         dry_run: bool = False,
+        max_transfers: int = 1,
     ):
         """With dry_run=True, pass a StateDB.snapshot(): Drive is only read, the
         local disk isn't touched, and every change is reported via ``oplog``."""
@@ -122,6 +135,12 @@ class SyncEngine:
         self._vgone: set[str] = set()
         self._vcreated: set[str] = set()
         self._dry_ids = 0
+        # Transfers run on up to max_transfers worker threads (see tasks.py);
+        # everything else stays on the calling thread.
+        self._tasks = Tasks(1 if dry_run else max_transfers, stop_on=UNREACHABLE)
+        self._reserved: set[str] = set()  # paths downloads in flight will create
+        self._remote_failed: list[str] | None = None
+        self.batch_limit: int | None = None  # see BATCH_S
         # For status reporting (read from the D-Bus thread):
         self.active: set[str] = set()  # rel paths being transferred right now
         self.listeners: list[Callable[[list[str]], None]] = []  # called with changed rels
@@ -129,6 +148,8 @@ class SyncEngine:
         self.db = db
         self.root = Path(root).expanduser().resolve()
         self.tmp = self.root / TMP_DIRNAME
+        if not dry_run:
+            clean_tmp(self.tmp)  # recent partial transfers are kept and resumed
         self.excluded = set(excluded)
         self.rules = rules or IgnoreRules(BUILTIN_IGNORES)
         self.settle_s = settle_s
@@ -147,6 +168,9 @@ class SyncEngine:
         # Set when we create untracked local files (conflicted copies) that the
         # next local pass needs to upload.
         self.dirty = False
+        # Folders holding files that were still being written during the last
+        # local pass (the daemon rescans them once they've settled).
+        self.deferred_dirs: set[str] = set()
         # rel_path -> last error, for status reporting (D-Bus later).
         self.errors: dict[str, str] = {}
         self._stats = PassStats()
@@ -192,7 +216,13 @@ class SyncEngine:
             self.active.discard(rel)
             self._notify(rel)
 
+    def _barrier(self) -> None:
+        """Before moving or deleting things: let transfers in flight land first."""
+        if self._tasks.busy:
+            self._tasks.wait_all()
+
     def _fx_download(self, f: dict, rel: str):
+        """Generator (see tasks.py): fetches on a worker, places the file here."""
         size = int(f.get("size", 0))
         self._stats.downloaded += 1
         if self.dry_run:
@@ -202,7 +232,15 @@ class SyncEngine:
             ts = rfc3339_to_ts(f["modifiedTime"]) if f.get("modifiedTime") else 0
             return FakeStat(size, int(ts * 1e9))
         with self._activity(rel):
-            st = download_file(self.client, f, self.root / rel, self.tmp)
+            self._reserved.add(rel)
+            try:
+                part = yield lambda: fetch_part(self.client, f, self.tmp)
+                try:
+                    st = place_part(part, f, self.root / rel)
+                finally:
+                    part.unlink(missing_ok=True)
+            finally:
+                self._reserved.discard(rel)
         self._op("download", rel, file_id=f["id"], size=st.st_size, md5=f.get("md5Checksum"))
         return st
 
@@ -231,6 +269,7 @@ class SyncEngine:
         self._op("mkdir", rel)
 
     def _fx_move_local(self, src: str, dst: str, *, op: str = "move_local", reason: str | None = None):
+        self._barrier()
         if self.dry_run:
             self._vmoves.append((dst, src))
         else:
@@ -238,6 +277,7 @@ class SyncEngine:
         self._op(op, dst, src=src, reason=reason)
 
     def _fx_trash_local(self, rel: str, reason: str) -> None:
+        self._barrier()
         if self.dry_run:
             self._vgone.add(rel)
         else:
@@ -245,6 +285,7 @@ class SyncEngine:
         self._op("trash_local", rel, reason=reason)
 
     def _fx_delete_local(self, rel: str, reason: str) -> None:
+        self._barrier()
         if self.dry_run:
             self._vgone.add(rel)
         else:
@@ -265,7 +306,8 @@ class SyncEngine:
         self._op("create_folder", rel, file_id=f["id"])
         return f
 
-    def _fx_upload_new(self, rel, path, name, parent_id, mtime, file_id) -> dict:
+    def _fx_upload_new(self, rel, path, name, parent_id, mtime, file_id):
+        """Generator (see tasks.py) returning Drive's metadata for the new file."""
         if self.dry_run:
             size = path.stat().st_size
             self._op("upload", rel, file_id=file_id, size=size)
@@ -275,11 +317,13 @@ class SyncEngine:
                 "md5Checksum": md5_file(path), "size": str(size),
             }
         with self._activity(rel):
-            f = self.client.upload_new(path, name, parent_id, mtime=mtime, file_id=file_id)
+            f = yield lambda: self.client.upload_new(
+                path, name, parent_id, mtime=mtime, file_id=file_id, resume_dir=self.tmp)
         self._op("upload", rel, file_id=f["id"], size=int(f.get("size", 0)), md5=f.get("md5Checksum"))
         return f
 
-    def _fx_update_content(self, rel, file_id, path, mtime) -> dict:
+    def _fx_update_content(self, rel, file_id, path, mtime):
+        """Generator (see tasks.py) returning Drive's updated metadata."""
         if self.dry_run:
             size = path.stat().st_size
             self._op("update", rel, file_id=file_id, size=size)
@@ -288,11 +332,13 @@ class SyncEngine:
             f.update(md5Checksum=md5_file(path), size=str(size))
             return f
         with self._activity(rel):
-            f = self.client.update_content(file_id, path, mtime=mtime)
+            f = yield lambda: self.client.update_content(
+                file_id, path, mtime=mtime, resume_dir=self.tmp)
         self._op("update", rel, file_id=file_id, size=int(f.get("size", 0)), md5=f.get("md5Checksum"))
         return f
 
     def _fx_move_remote(self, src: str, dst: str, file_id: str, **kw) -> dict | None:
+        self._barrier()
         if self.dry_run:
             f = self.client.get_file(file_id)
             if f is not None:
@@ -307,6 +353,7 @@ class SyncEngine:
         return f
 
     def _fx_trash_remote(self, rel: str, file_id: str, reason: str) -> None:
+        self._barrier()
         if not self.dry_run:
             self.client.trash(file_id)
         self._op("trash_remote", rel, file_id=file_id, reason=reason)
@@ -356,6 +403,8 @@ class SyncEngine:
             for it in self.db.in_dir(parent_rel)
             if it.file_id != f["id"]
         }
+        taken.update(posixpath.basename(r) for r in self._reserved
+                     if posixpath.dirname(r) == parent_rel)
         if parent_rel == "":
             taken.add(TMP_DIRNAME)
         return self._join(parent_rel, dedupe(base, taken))
@@ -474,6 +523,18 @@ class SyncEngine:
         """Apply changes parents-first. Returns ids that failed (retried next pass)."""
         pending = dict(latest)
         failed: list[str] = []
+        self._remote_failed = failed
+        try:
+            self._apply_in_order(pending, failed)
+            self._tasks.wait_all()
+        except BaseException:
+            self._tasks.drain()
+            raise
+        finally:
+            self._remote_failed = None
+        return failed
+
+    def _apply_in_order(self, pending: dict[str, dict | None], failed: list[str]) -> None:
         while pending:
             progressed = False
             for fid, f in list(pending.items()):
@@ -492,14 +553,21 @@ class SyncEngine:
                 for fid, f in pending.items():
                     self._apply_remote_safely(fid, f, failed)
                 break
-        return failed
 
-    def _apply_remote_safely(self, fid: str, f: dict | None, failed: list[str]) -> None:
-        try:
-            self._apply_remote_one(fid, f)
-        except Exception as e:  # noqa: BLE001 — keep going, retry later
+    def _apply_remote_safely(self, fid: str, f: dict | None, failed: list[str] | None) -> None:
+        def err(e: Exception) -> None:  # keep going; retried next pass
             self._fail(self._rel_for_error(fid, f), e)
-            failed.append(fid)
+            if failed is not None:
+                failed.append(fid)
+
+        try:
+            gen = self._apply_remote_one(fid, f)
+        except UNREACHABLE:
+            raise
+        except Exception as e:  # noqa: BLE001
+            err(e)
+            return
+        self._tasks.start(gen, None, err)
 
     def _rel_for_error(self, fid: str, f: dict | None) -> str:
         """Best guess at the local path an item maps to, for error reporting."""
@@ -515,7 +583,8 @@ class SyncEngine:
                     pass
         return (f or {}).get("name", fid)
 
-    def _apply_remote_one(self, fid: str, f: dict | None) -> None:
+    def _apply_remote_one(self, fid: str, f: dict | None):
+        """Generator (see tasks.py)."""
         if fid == self.root_id:
             return
         item = self.db.by_id(fid)
@@ -543,9 +612,9 @@ class SyncEngine:
             if item:
                 self._remote_removed(item)
         elif item is None:
-            self._remote_new(f, parent_rel)
+            yield from self._remote_new(f, parent_rel)
         else:
-            self._remote_changed(item, f, parent_rel)
+            yield from self._remote_changed(item, f, parent_rel)
 
     def _remote_removed(self, item: Item) -> None:
         if item.is_folder:
@@ -596,7 +665,7 @@ class SyncEngine:
             # Contents may predate this change (moved in / restored from trash).
             for child in self.client.list_children(f["id"]):
                 if self.db.by_id(child["id"]) is None:
-                    self._apply_remote_one(child["id"], child)
+                    self._apply_remote_safely(child["id"], child, self._remote_failed)
             return
 
         if is_google_doc(mime):
@@ -610,7 +679,8 @@ class SyncEngine:
                 self.db.upsert(make_item(f, rel, dest.stat()))  # identical — adopt
                 return
             self._set_aside(rel)
-        self.db.upsert(make_item(f, rel, self._download(f, rel)))
+        st = yield from self._download(f, rel)
+        self.db.upsert(make_item(f, rel, st))
         self._ok(rel)
 
     def _remote_changed(self, item: Item, f: dict, parent_rel: str) -> None:
@@ -672,7 +742,8 @@ class SyncEngine:
                     self.db.upsert(make_item(f, rel, dest.stat()))
                     return
                 self._set_aside(rel)  # edited on both sides
-        self.db.upsert(make_item(f, rel, self._download(f, rel)))
+        st = yield from self._download(f, rel)
+        self.db.upsert(make_item(f, rel, st))
         self._ok(rel)
 
     # ================================================================ exclusions
@@ -713,8 +784,8 @@ class SyncEngine:
             del paths[fid]
             changed = True
             f = self.client.get_file(fid)
-            if f is not None:
-                self._apply_remote_one(fid, f)  # downloads the folder and its contents
+            if f is not None:  # downloads the folder and its contents
+                self._apply_remote_safely(fid, f, self._remote_failed)
         if changed:
             self._save_excluded_paths(paths)
 
@@ -746,20 +817,47 @@ class SyncEngine:
 
     # ================================================================ local → remote
 
-    def local_pass(self) -> PassStats:
+    def local_pass(self, scope: Iterable[str] | None = None) -> PassStats:
+        """Push local changes to Drive. ``scope``: only look at these folders
+        (relative, "" = root) — e.g. the ones the file watcher saw change. A
+        folder's new subfolders are scanned fully; everything else is left for
+        a later full pass (the default)."""
         self._stats = PassStats()
+        self.deferred_dirs = set()
         if not self.root.is_dir():
             raise SyncError(f"Sync folder {self.root} is missing; not syncing deletions.")
+        try:
+            self._local_pass(scope)
+            self._tasks.wait_all()
+        except BaseException:
+            self._tasks.drain()
+            raise
+        return self._stats
+
+    def _local_pass(self, scope: Iterable[str] | None) -> None:
         self._guard("(excluded folders)", self.reconcile_exclusions)
+        self._barrier()  # re-included folders download before the scan
         now = time.time()
-        found = scan(self.root, self.rules)
+        batch_start, started0 = time.monotonic(), self._tasks.started
+        excluded_paths = list(self._excluded_paths().values())
+        if scope is None or self.dry_run:
+            dirs = None
+            found = scan(self.root, self.rules)
+            tracked = {it.rel_path: it for it in self.db.all()}
+        else:
+            dirs = self._scope_dirs(scope, excluded_paths)
+            found = scan(self.root, self.rules, dirs, descend=self._untracked_folder)
+            tracked = {it.rel_path: it for d in dirs for it in self.db.in_dir(d)}
+            for rel, it in list(tracked.items()):
+                if it.is_folder and (rel not in found or not is_dir_stat(found[rel])):
+                    # gone or replaced by a file: everything that was inside too
+                    tracked.update((c.rel_path, c) for c in self.db.descendants(rel))
         # Never upload into an excluded folder's place.
         if self.dry_run:
             found = self._virtualize(found)
-        for ex in self._excluded_paths().values():
+        for ex in excluded_paths:
             for rel in [r for r in found if r == ex or r.startswith(ex + "/")]:
                 del found[rel]
-        tracked = {it.rel_path: it for it in self.db.all()}
 
         def settled(st: os.stat_result) -> bool:
             return now - st.st_mtime >= self.settle_s
@@ -779,7 +877,7 @@ class SyncEngine:
         new_files = [r for r in new if not is_dir_stat(found[r])]
 
         # Finish or clean up creates interrupted by a crash.
-        self._recover_intents(found, tracked)
+        self._recover_intents(found, tracked, dirs)
 
         # 0. A path that switched between file and folder: drop the old remote item.
         for it in type_changed:
@@ -793,7 +891,7 @@ class SyncEngine:
         new_files = self._detect_moves(missing, new_files, found, settled)
 
         n_missing = sum(1 for it in missing.values() if not it.is_folder)
-        n_files = sum(1 for it in tracked.values() if not it.is_folder)
+        n_files = self.db.count_files()
         if (
             not self.allow_mass_delete
             and n_missing > self.mass_delete_limit
@@ -812,10 +910,16 @@ class SyncEngine:
                 continue
             self._guard(rel, self._local_deleted, missing[rel])
 
+        def batch_full() -> bool:
+            return self.batch_limit is not None and (
+                self._tasks.started - started0 >= self.batch_limit
+                or time.monotonic() - batch_start >= BATCH_S
+            )
+
         # 4. New files.
         for rel in new_files:
-            if not settled(found[rel]):
-                self._stats.deferred += 1
+            if not settled(found[rel]) or batch_full():
+                self._defer(rel)
                 continue
             self._guard(rel, self._local_new_file, rel, found[rel])
 
@@ -826,19 +930,45 @@ class SyncEngine:
                 continue
             if self.db.by_id(it.file_id) is None:
                 continue  # handled above
-            if not settled(st):
-                self._stats.deferred += 1
+            if not settled(st) or batch_full():
+                self._defer(rel)
                 continue
             self._guard(rel, self._local_modified, it, st)
 
-        return self._stats
+    def _defer(self, rel: str) -> None:
+        """Still being written: look at it again (its folder) once it settles."""
+        self._stats.deferred += 1
+        self.deferred_dirs.add(posixpath.dirname(rel))
+
+    def _untracked_folder(self, rel: str) -> bool:
+        it = self.db.by_path(rel)
+        return it is None or not it.is_folder
+
+    def _scope_dirs(self, scope: Iterable[str], excluded_paths: list[str]) -> set[str]:
+        """The folders to scan for a scoped pass: each requested folder, or its
+        nearest existing parent if it's gone (so its removal is noticed)."""
+        dirs = set()
+        for d in scope:
+            while d and not (self.root / d).is_dir():
+                d = posixpath.dirname(d)
+            under = lambda p, d=d: d == p or d.startswith(p + "/")  # noqa: E731
+            if d and (self.rules.ignored(d) or any(under(ex) for ex in excluded_paths)
+                      or under(TMP_DIRNAME)):
+                continue
+            dirs.add(d)
+        return dirs
 
     def _guard(self, rel: str, fn, *args) -> None:
+        """Run a per-item handler; failures are recorded for that item (and
+        retried next pass). Generator handlers continue in the background."""
         try:
-            fn(*args)
-            self._ok(rel)
+            result = fn(*args)
+        except UNREACHABLE:
+            raise
         except Exception as e:  # noqa: BLE001 — per-item; retried next pass
             self._fail(rel, e)
+            return
+        self._tasks.start(result, lambda: self._ok(rel), lambda e: self._fail(rel, e))
 
     def _detect_moves(self, missing, new_files, found, settled) -> list[str]:
         by_size: dict[int, list[Item]] = {}
@@ -870,6 +1000,8 @@ class SyncEngine:
                     self._local_move(match, rel)
                     del missing[old_rel]
                     continue
+                except UNREACHABLE:
+                    raise
                 except Exception as e:  # noqa: BLE001
                     self._fail(rel, e)
             remaining.append(rel)
@@ -932,7 +1064,8 @@ class SyncEngine:
             if f and not f.get("trashed") and f.get("md5Checksum") != item.md5:
                 # Edited on Drive since we last synced: the edit wins over the delete.
                 if self._abs(item.rel_path).parent.is_dir():
-                    self.db.upsert(make_item(f, item.rel_path, self._download(f, item.rel_path)))
+                    st = self._tasks.run(self._download(f, item.rel_path))
+                    self.db.upsert(make_item(f, item.rel_path, st))
                     return
         self._fx_trash_remote(item.rel_path, item.file_id, "deleted locally")
         self.db.delete(item.file_id)
@@ -950,17 +1083,15 @@ class SyncEngine:
         if existing:
             f = existing[0]
         else:
-            f = self._create_with_intent(
-                rel, parent_id, lambda fid: self._fx_create_folder(rel, name, parent_id, fid)
-            )
+            f = self._fx_create_folder(rel, name, parent_id, self._intent_id(rel, parent_id))
         self.db.upsert(make_item(f, rel, None))
         self.db.remove_pending(rel)
         self._stats.folders_created += 1
 
-    def _create_with_intent(self, rel: str, parent_id: str, create) -> dict:
-        """Create on Drive under a pre-generated id journaled in the DB first, so a
-        retry or a crash between "Drive created it" and "we recorded it" reuses
-        the same id instead of making a duplicate."""
+    def _intent_id(self, rel: str, parent_id: str) -> str:
+        """The id to create rel on Drive with: pre-generated and journaled in the
+        DB first, so a retry or a crash between "Drive created it" and "we
+        recorded it" reuses the same id instead of making a duplicate."""
         intent = self.db.pending(rel)
         if intent and intent["parent_id"] != parent_id:
             self._abandon_intent(intent)
@@ -971,7 +1102,7 @@ class SyncEngine:
         else:
             file_id = self._new_id()
             self.db.add_pending(rel, file_id, parent_id)
-        return create(file_id)
+        return file_id
 
     def _abandon_intent(self, intent: dict) -> None:
         """Trash whatever an interrupted create left on Drive (if anything)."""
@@ -981,10 +1112,12 @@ class SyncEngine:
             self._stats.trashed_remote += 1
         self.db.remove_pending(intent["rel_path"])
 
-    def _recover_intents(self, found: dict, tracked: dict) -> None:
+    def _recover_intents(self, found: dict, tracked: dict, dirs: set[str] | None) -> None:
         """Settle creates journaled by an earlier run that didn't finish."""
         for intent in self.db.all_pending():
             rel = intent["rel_path"]
+            if dirs is not None and rel not in found and posixpath.dirname(rel) not in dirs:
+                continue  # outside this scoped pass: can't tell whether it's still there
             if self.db.by_id(intent["file_id"]) is not None:
                 self.db.remove_pending(rel)  # it completed; only the cleanup was lost
             elif rel in found and rel not in tracked:
@@ -993,7 +1126,8 @@ class SyncEngine:
                 # The local item is gone (deleted/renamed while we were down).
                 self._guard(rel, self._abandon_intent, intent)
 
-    def _local_new_file(self, rel: str, st: os.stat_result) -> None:
+    def _local_new_file(self, rel: str, st: os.stat_result):
+        """Generator (see tasks.py): upload a new local file."""
         path = self._abs(rel)
         if rel.endswith(STUB_EXTS) and read_stub_id(path):
             return  # a copy of a Google-Docs link file; never upload these
@@ -1001,55 +1135,53 @@ class SyncEngine:
         if parent_id is None:
             raise SyncError("parent folder isn't synced")
         name = to_remote(posixpath.basename(rel))
-        local_md5 = md5_file(path)
+        local_md5 = yield lambda: md5_file(path)
         # Adopt an identical untracked remote file (e.g. after a crash mid-upload).
+        same_name = yield lambda: self.client.find_children(parent_id, name)
         f = next(
-            (
-                c for c in self.client.find_children(parent_id, name)
-                if c.get("md5Checksum") == local_md5 and self.db.by_id(c["id"]) is None
-            ),
+            (c for c in same_name
+             if c.get("md5Checksum") == local_md5 and self.db.by_id(c["id"]) is None),
             None,
         )
         if f is None:
-            f = self._create_with_intent(
-                rel,
-                parent_id,
-                lambda fid: self._fx_upload_new(rel, path, name, parent_id, st.st_mtime, fid),
-            )
+            file_id = self._intent_id(rel, parent_id)
+            f = yield from self._fx_upload_new(rel, path, name, parent_id, st.st_mtime, file_id)
             if f.get("md5Checksum") != local_md5:
                 # Recovered an earlier, interrupted create whose content is now
                 # stale (the file changed since): bring it up to date.
-                f = self._fx_update_content(rel, f["id"], path, st.st_mtime)
+                f = yield from self._fx_update_content(rel, f["id"], path, st.st_mtime)
             self._stats.uploaded += 1
         # Base stat is from *before* the upload: if the file changed meanwhile,
         # the next pass sees the difference and uploads again.
         self.db.upsert(make_item(f, rel, st))
         self.db.remove_pending(rel)
 
-    def _local_modified(self, item: Item, st: os.stat_result) -> None:
+    def _local_modified(self, item: Item, st: os.stat_result):
+        """Generator (see tasks.py): push a local edit."""
         path = self._abs(item.rel_path)
         if is_google_doc(item.mime_type):
             # Link files aren't real content; ignore edits.
             item.local_mtime_ns, item.local_size = st.st_mtime_ns, st.st_size
             self.db.upsert(item)
             return
-        local_md5 = md5_file(path)
+        local_md5 = yield lambda: md5_file(path)
         if local_md5 == item.md5:  # touched, not changed
             item.local_mtime_ns, item.local_size = st.st_mtime_ns, st.st_size
             self.db.upsert(item)
             return
 
-        f = self.client.get_file(item.file_id)
+        f = yield lambda: self.client.get_file(item.file_id)
         if f is None or f.get("trashed"):
             # Deleted on Drive but edited here: the edit wins — upload as new.
             self.db.delete(item.file_id)
-            self._local_new_file(item.rel_path, st)
+            yield from self._local_new_file(item.rel_path, st)
             return
         if f.get("md5Checksum") != item.md5:
             # Changed on both sides.
             self._set_aside(item.rel_path)
-            self.db.upsert(make_item(f, item.rel_path, self._download(f, item.rel_path)))
+            got = yield from self._download(f, item.rel_path)
+            self.db.upsert(make_item(f, item.rel_path, got))
             return
-        f = self._fx_update_content(item.rel_path, item.file_id, path, st.st_mtime)
+        f = yield from self._fx_update_content(item.rel_path, item.file_id, path, st.st_mtime)
         self.db.upsert(make_item(f, item.rel_path, st))
         self._stats.uploaded += 1

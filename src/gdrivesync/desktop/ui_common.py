@@ -21,6 +21,8 @@ ICONS = {
     "paused": "media-playback-pause-symbolic",
     "error": "dialog-warning-symbolic",
     "offline": "network-offline-symbolic",
+    "signed_out": "dialog-password-symbolic",
+    "stopped": "action-unavailable-symbolic",
 }
 
 
@@ -64,7 +66,7 @@ def plural(n: int, word: str, many: str | None = None) -> str:
 
 @dataclass
 class Summary:
-    state: str  # offline | paused | error | syncing | synced
+    state: str  # stopped | paused | signed_out | offline | error | syncing | synced
     label: str
     detail: str = ""
     lines: list[str] = field(default_factory=list)  # one per folder pair
@@ -77,7 +79,7 @@ class Summary:
 def summarize(state: dict | None) -> Summary:
     """Overall status from the service's GetState() (None = service not running)."""
     if state is None:
-        return Summary("offline", "Sync service isn't running",
+        return Summary("stopped", "Sync service isn't running",
                        "Start it from the menu, or: systemctl --user start gdrivesync")
     pairs = state.get("pairs", [])
     errors = sum(len(p.get("errors", {})) for p in pairs)
@@ -95,6 +97,13 @@ def summarize(state: dict | None) -> Summary:
         lines.append(f"{p['name']}: {', '.join(bits) or 'up to date'}")
     if state.get("paused"):
         return Summary("paused", "Syncing is paused", "Resume to continue syncing", lines)
+    if state.get("connection") == "signed_out":
+        return Summary("signed_out", "Sign in to Google Drive again",
+                       "Google no longer accepts the saved sign-in. Open Settings → Account "
+                       "to sign in; syncing resumes by itself.", lines)
+    if state.get("connection") == "offline":
+        return Summary("offline", "Can't reach Google Drive",
+                       "No connection. Changes will sync when you're back online.", lines)
     if errors or stopped:
         label = plural(errors, "item") + " couldn't sync" if errors else \
             f"{', '.join(stopped)} stopped syncing"
@@ -113,6 +122,7 @@ class NotificationTracker:
         self._seen_ops: set = set()
         self._errors: set = set()
         self._online = False
+        self._signed_out = False
 
     def update(self, state: dict | None) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
@@ -128,6 +138,13 @@ class NotificationTracker:
                for e in state.get("recent", [])}
         errors = {(p["name"], path): msg
                   for p in state.get("pairs", []) for path, msg in p.get("errors", {}).items()}
+
+        signed_out = state.get("connection") == "signed_out"
+        if signed_out and not self._signed_out:  # actionable, so even at startup
+            out.append(("Sign in to Google Drive again",
+                        "Google no longer accepts the saved sign-in, so nothing is syncing. "
+                        "Open Google Drive Sync settings → Account to sign in."))
+        self._signed_out = signed_out
 
         if self._started:
             for key, e in ops.items():

@@ -177,7 +177,7 @@ def test_drive_client_maps_token_errors():
     svc.changes.return_value.list.return_value.execute.side_effect = HttpError(
         httplib2.Response({"status": 410}), b"{}"
     )
-    client._local = mock.Mock(svc=svc)
+    client._local, client._creds_gen = mock.Mock(svc=svc, gen=0), 0
     with pytest.raises(InvalidPageToken):
         client.changes_since("123")
     svc.changes.return_value.list.return_value.execute.side_effect = HttpError(

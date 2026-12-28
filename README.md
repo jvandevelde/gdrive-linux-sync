@@ -280,6 +280,6 @@ pytest -m slow -s           # 100k-file benchmark
 
 GitHub Actions (`.github/workflows/ci.yml`) runs all three on every push, builds the
 `.deb`, and runs the suite against the installed package on Ubuntu 24.04 and 26.04. When
-that passes on the default branch, the `.deb` is published as release
-`v<version>.<run number>`. For a new base version, change `__version__` in
-`src/gdrivesync/__init__.py` and `version` in `pyproject.toml`.
+that passes on the default branch, the `.deb` is published as a release
+with the minor version bumped: `v0.2.0`, `v0.3.0`, … To jump to another version, such as
+1.0.0, set `__version__` in `src/gdrivesync/__init__.py` and `version` in `pyproject.toml`.

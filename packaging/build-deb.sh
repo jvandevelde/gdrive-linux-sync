@@ -11,7 +11,7 @@
 # Needs pip to download the wheels (sudo apt install python3-pip), or set PIP
 # to another one, e.g. PIP=".venv/bin/pip".
 #
-# Set VERSION to override the version from the source (CI adds a build number).
+# Set VERSION to override the version from the source (CI uses next-version.sh).
 #
 # Desktop integration stays per user, as with pipx: gdrivesync install-desktop
 set -eu

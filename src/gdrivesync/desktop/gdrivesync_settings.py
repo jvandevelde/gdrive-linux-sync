@@ -23,7 +23,7 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 import ui_gio  # noqa: E402
 from ui_common import (  # noqa: E402
-    APP_ID, SERVICE_UNIT, autostart_entry, autostart_path, cli_command, journal_argv, log_time,
+    SETTINGS_ID, SERVICE_UNIT, autostart_entry, autostart_path, cli_command, journal_argv, log_time,
     ops_argv, parse_journal_line, parse_ops_line, sentence, short_time, summarize,
 )
 
@@ -811,7 +811,7 @@ class SettingsWindow(Adw.ApplicationWindow):
 
 class SettingsApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID,
+        super().__init__(application_id=SETTINGS_ID,
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.window = None
 

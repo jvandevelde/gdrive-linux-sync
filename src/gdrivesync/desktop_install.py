@@ -30,6 +30,7 @@ MIME_TYPES = [
 ]
 DESKTOP_ID = "gdrivesync-open.desktop"
 APP_ID = "io.github.jvandevelde.GDriveSync"
+SETTINGS_ID = APP_ID + ".Settings"  # the settings window's GTK application ID
 BOOKMARK_TAG = "gdrivesync"
 
 
@@ -48,7 +49,9 @@ def paths() -> dict[str, Path]:
         "mime": data / "mime/packages/gdrivesync.xml",
         "desktop": data / "applications" / DESKTOP_ID,
         "bookmarks": _config_home() / "gtk-3.0/bookmarks",  # GTK 4 Nautilus reads it too
-        "app": data / "applications" / f"{APP_ID}.desktop",
+        # named after the window's app ID, so GNOME matches the two
+        "app": data / "applications" / f"{SETTINGS_ID}.desktop",
+        "old_app": data / "applications" / f"{APP_ID}.desktop",  # older installs
         "autostart": _config_home() / "autostart/gdrivesync-tray.desktop",
     }
 
@@ -166,6 +169,7 @@ def install(settings: config.Settings, *, bookmarks: bool = True,
     notes.append("Google Docs link files (.gdoc, .gsheet, …) now open in the browser")
 
     cli = cli_exe()
+    p["old_app"].unlink(missing_ok=True)
     p["app"].write_text(app_entry(cli))
     notes.append("“Google Drive Sync” settings app added to the app grid")
     if tray_autostart:
@@ -192,7 +196,7 @@ def install(settings: config.Settings, *, bookmarks: bool = True,
 def uninstall(settings: config.Settings) -> list[str]:
     p = paths()
     removed = []
-    for key in ("extension", "mime", "desktop", "app", "autostart"):
+    for key in ("extension", "mime", "desktop", "app", "old_app", "autostart"):
         if p[key].exists():
             p[key].unlink()
             removed.append(str(p[key]))

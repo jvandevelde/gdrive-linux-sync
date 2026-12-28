@@ -26,8 +26,12 @@ def home(tmp_path, monkeypatch):
 
 def test_install_and_uninstall(home, capsys):
     tmp, settings, root = home
-    assert cli.main(["install-desktop"]) == 0
     p = desktop_install.paths()
+    p["old_app"].parent.mkdir(parents=True)
+    p["old_app"].write_text("[Desktop Entry]\n")  # from an older install
+    assert cli.main(["install-desktop"]) == 0
+    assert not p["old_app"].exists()
+    assert p["app"].name == "io.github.jvandevelde.GDriveSync.Settings.desktop"
     ext = p["extension"].read_text()
     assert "class GDriveSyncExtension" in ext
     assert p["mime"].read_text().count("<glob pattern=") == 9

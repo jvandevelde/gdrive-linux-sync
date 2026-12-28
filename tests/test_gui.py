@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from jeepney.bus_messages import message_bus
 from jeepney.io.blocking import open_dbus_connection
 
 import gdrivesync
+from gdrivesync.desktop.ui_common import SETTINGS_ID
 from gdrivesync.desktop_install import system_python
 
 HERE = Path(__file__).parent
@@ -98,7 +100,9 @@ def notifications(session_bus):
     conn.close()
 
 
-def run_harness(script, tmp_path, session_bus, display, root, screenshots=None):
+def harness_env(tmp_path, session_bus, display, root):
+    """Environment for running the desktop programs against fakes; and the file
+    the fake CLI and systemctl record their calls in."""
     log = tmp_path / "calls.jsonl"
     cfg = tmp_path / "config.json"
     ops = tmp_path / "ops.jsonl"
@@ -137,6 +141,11 @@ def run_harness(script, tmp_path, session_bus, display, root, screenshots=None):
         "PYTHONPATH": str(HERE / "gui"),
     }
     (tmp_path / "run").mkdir(mode=0o700, exist_ok=True)
+    return env, log
+
+
+def run_harness(script, tmp_path, session_bus, display, root, screenshots=None):
+    env, log = harness_env(tmp_path, session_bus, display, root)
     if screenshots:
         env["SCREENSHOT_DIR"] = str(screenshots)
     proc = subprocess.run([PY, str(HERE / "gui" / script)], capture_output=True, text=True,
@@ -157,6 +166,30 @@ def test_settings_window(service, session_bus, display, tmp_path):
     assert ["cli", "config", "--json"] in calls
     assert (shots / "settings-status.png").stat().st_size > 10_000
     assert d.paused is False  # the window resumed what it paused
+
+
+@pytest.mark.skipif(not HAVE_GTK4, reason="needs GTK 4 + libadwaita for the system Python")
+def test_settings_opens_while_the_service_runs(service, session_bus, display, tmp_path):
+    # The service owns the bus name; Settings once used the same ID as its app
+    # ID, so GTK handed every launch to the service and the window never opened.
+    env, _ = harness_env(tmp_path, session_bus, display, service[1])
+    proc = subprocess.Popen([PY, str(DESKTOP / "gdrivesync_settings.py"), "--page", "log"],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        with open_dbus_connection(bus=session_bus) as conn:
+            deadline = time.monotonic() + 30
+            while proc.poll() is None and time.monotonic() < deadline:
+                reply = conn.send_and_get_reply(message_bus.NameHasOwner(SETTINGS_ID))
+                if reply.body[0]:
+                    break
+                time.sleep(0.2)
+            else:
+                pytest.fail(f"Settings didn't start: {proc.communicate(timeout=5)[0][-2000:]}")
+        time.sleep(1)
+        assert proc.poll() is None, proc.communicate(timeout=5)[0][-2000:]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
 
 
 @pytest.mark.skipif(not HAVE_TRAY, reason="needs GTK 3 + AyatanaAppIndicator3")

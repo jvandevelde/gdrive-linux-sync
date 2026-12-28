@@ -85,8 +85,11 @@ gdrivesync tray &               # start the status icon now
 gdrivesync settings             # or open "Google Drive Sync" from the app grid
 ```
 
-The **status icon** shows whether everything is up to date, syncing, paused, has a problem,
-or the service isn't running. Its menu opens your folders, syncs now, pauses/resumes, lists
+The **status icon** is a cloud whose colour says how things stand: green with a check when
+everything is up to date, blue with spinning arrows while files sync, red with "!" when
+something can't sync, orange with a padlock when you need to sign in again, and grey when
+syncing is paused, offline or the service isn't running. (The arrows stand still if you've
+turned on *Reduce animation* in GNOME's Accessibility settings.) Its menu opens your folders, syncs now, pauses/resumes, lists
 recent activity and opens settings. You get a desktop notification when a file was edited in
 two places (and a conflicted copy was kept), when something can't sync, or when the service
 stops.

@@ -139,6 +139,7 @@ def harness_env(tmp_path, session_bus, display, root):
         "FAKE_OPS": str(ops),
         "GDRIVESYNC_JOURNALCTL": f"{PY} {HERE / 'gui/fake_journalctl.py'}",
         "PYTHONPATH": str(HERE / "gui"),
+        "GSETTINGS_BACKEND": "memory",  # default settings (animations on), not the user's
     }
     (tmp_path / "run").mkdir(mode=0o700, exist_ok=True)
     return env, log

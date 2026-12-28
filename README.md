@@ -283,3 +283,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs all three on every push, builds
 that passes on the default branch, the `.deb` is published as a release
 with the minor version bumped: `v0.2.0`, `v0.3.0`, … To jump to another version, such as
 1.0.0, set `__version__` in `src/gdrivesync/__init__.py` and `version` in `pyproject.toml`.
+
+Once a day, `.github/workflows/security.yml` checks the libraries bundled in the latest
+release for known vulnerabilities. If a rebuild fixes any, it's tested and released the same
+way; if it doesn't, or the tests fail, an issue is opened.

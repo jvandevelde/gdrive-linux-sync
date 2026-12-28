@@ -1,0 +1,89 @@
+name: Security updates
+
+# The .deb bundles Python libraries that apt doesn't update. Every day, check the
+# ones in the latest release for known vulnerabilities. If a rebuild (which picks
+# up the newest versions) fixes any, test and release it; if something needs a
+# person, open an issue.
+on:
+  schedule:
+    - cron: "23 10 * * *"  # UTC
+  workflow_dispatch:
+  push:  # a dry run when the check itself changes: never releases or opens issues
+    paths: [.github/workflows/security.yml, packaging/security-check.py]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Check the latest release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      notes: ${{ steps.check.outputs.notes }}
+      remaining: ${{ steps.check.outputs.remaining }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download the release and rebuild it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern '*.deb' --output "$RUNNER_TEMP/released.deb"
+          ./packaging/build-deb.sh
+          mv dist/*.deb "$RUNNER_TEMP/rebuilt.deb"
+      - name: Compare known vulnerabilities
+        id: check
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pip-audit
+          "$RUNNER_TEMP/venv/bin/python" packaging/security-check.py \
+            "$RUNNER_TEMP/released.deb" "$RUNNER_TEMP/rebuilt.deb" > result
+          cat result | tee -a "$GITHUB_STEP_SUMMARY"
+          cat result >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Release
+    needs: audit
+    if: needs.audit.outputs.publish == 'true' && github.event_name != 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: true
+      notes: ${{ needs.audit.outputs.notes }}
+
+  issue:
+    name: Update the issue
+    needs: [audit, release]
+    if: always() && needs.audit.result == 'success' && github.event_name != 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITLE: Security updates need attention
+      REMAINING: ${{ needs.audit.outputs.remaining }}
+      NOTES: ${{ needs.audit.outputs.notes }}
+      RELEASE: ${{ needs.release.result }}
+    steps:
+      - name: Open, update or close it
+        run: |
+          body=""
+          if [ "$RELEASE" = failure ]; then
+            body+=$'A rebuild fixes these, but testing or publishing it failed (see the "Security updates" runs under Actions):\n\n'"$NOTES"$'\n\n'
+          fi
+          if [ -n "$REMAINING" ]; then
+            body+=$'Still vulnerable after a rebuild. Either there is no fix yet, or something holds the library back (a version limit in another library, or our Python 3.10 minimum):\n\n'"$REMAINING"
+          fi
+          issue=$(gh issue list --state open --app github-actions --json number,title \
+            --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -z "$body" ]; then
+            if [ -n "$issue" ]; then gh issue close "$issue" --comment "Nothing left to fix."; fi
+          elif [ -z "$issue" ]; then
+            gh issue create --title "$TITLE" --body "$body"
+          else
+            gh issue edit "$issue" --body "$body"
+          fi

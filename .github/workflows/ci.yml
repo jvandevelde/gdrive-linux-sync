@@ -6,6 +6,10 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_call:  # from security.yml, to release a rebuild with security fixes
+    inputs:
+      release: { type: boolean, default: false }
+      notes: { type: string, default: "" }
 
 permissions:
   contents: read
@@ -13,7 +17,7 @@ permissions:
 # One run at a time on the default branch, so two merges can't pick the same version.
 # If several merges queue up, the newest one's release covers them all.
 concurrency:
-  group: ci-${{ github.ref_name == github.event.repository.default_branch && 'release' || github.run_id }}
+  group: ci-${{ (inputs.release || github.ref_name == github.event.repository.default_branch) && 'release' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -90,7 +94,7 @@ jobs:
   release:
     name: Publish release
     needs: [test, build, test-deb]
-    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: inputs.release || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -105,6 +109,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.build.outputs.version }}
+          NOTES: ${{ inputs.notes }}
         run: |
           gh release create "v$VERSION" dist/*.deb --target "$GITHUB_SHA" \
-            --title "gdrivesync $VERSION" --generate-notes
+            --title "gdrivesync $VERSION" --notes "$NOTES" --generate-notes

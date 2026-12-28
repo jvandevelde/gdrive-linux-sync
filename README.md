@@ -14,11 +14,17 @@ a `.deb` package.
    enable the **Google Drive API**, configure the OAuth consent screen
    (External, add yourself as a test user), and create an OAuth client of type
    **Desktop app**. Download the JSON to `~/.config/gdrivesync/client_secret.json`.
-2. Install — either as a `.deb` (uses Ubuntu's own Python libraries):
+2. Install — either as a `.deb` (Ubuntu 24.04 or later):
    ```sh
+   sudo apt install python3-pip                 # the build downloads the Python libraries
    ./packaging/build-deb.sh                     # → dist/gdrivesync_<version>_all.deb
    sudo apt install ./dist/gdrivesync_*_all.deb
    ```
+   The package carries its own copies of the Python libraries it needs (Google's API
+   client, watchdog, …), because Ubuntu's are too old on 24.04. They're kept apart in
+   `/usr/lib/gdrivesync` and don't affect other programs;
+   `/usr/share/doc/gdrivesync/BUNDLED.txt` lists them. They aren't updated by
+   `apt upgrade`, so rebuild and reinstall now and then to pick up their fixes.
    …or for development:
    ```sh
    pipx install -e .        # or: python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'

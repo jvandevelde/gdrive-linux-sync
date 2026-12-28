@@ -487,13 +487,25 @@ on the sync thread.
 ### Packaging
 
 `packaging/build-deb.sh` builds `dist/gdrivesync_<version>_all.deb` with plain
-`dpkg-deb` (no debhelper): the package in `/usr/lib/python3/dist-packages`, a
+`dpkg-deb` (no debhelper): the package in `/usr/lib/gdrivesync`, a
 `/usr/bin/gdrivesync` launcher on the system Python, the user unit in
 `/usr/lib/systemd/user/` (`ExecStart=/usr/bin/gdrivesync daemon`) and the docs.
-It depends on Ubuntu's own `python3-googleapi`, `python3-google-auth-oauthlib`,
-`python3-watchdog`, `python3-jeepney` and the GTK/libadwaita introspection
-packages, and recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` /
-`prerm` byte-compile / clean up with `py3compile` / `py3clean` when present.
+
+The Python libraries are bundled in `/usr/lib/gdrivesync/vendor` rather than
+taken from Ubuntu: 24.04 ships `python3-googleapi` 1.7 and `python3-watchdog` 3,
+older than we need (≥ 2.100, ≥ 4). The build reads the requirements from
+`pyproject.toml` and `pip install --target`s pure-Python wheels for Python 3.10
+(`--abi none`; `.so` files fail the build), so the package stays
+`Architecture: all`. Only `/usr/bin/gdrivesync` puts `vendor` on `sys.path`
+(ahead of dist-packages, and with `-s` so user site-packages can't interfere),
+so nothing else on the system sees these copies. certifi's CA bundle is a
+symlink to `/etc/ssl/certs/ca-certificates.crt`, as in Ubuntu's own package.
+The cost: security fixes in the bundled libraries need a rebuild — the versions
+are listed in `/usr/share/doc/gdrivesync/BUNDLED.txt`. Depends only on
+`python3`, `ca-certificates` and the GTK/libadwaita introspection packages
+(the desktop parts run on the system Python and need only PyGObject);
+recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` byte-compiles
+with `compileall`, `prerm` removes the `__pycache__` directories.
 Desktop integration stays per user (`gdrivesync install-desktop`).
 
 ### Known limitations / later hardening

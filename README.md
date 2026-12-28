@@ -14,7 +14,9 @@ a `.deb` package.
    enable the **Google Drive API**, configure the OAuth consent screen
    (External, add yourself as a test user), and create an OAuth client of type
    **Desktop app**. Download the JSON to `~/.config/gdrivesync/client_secret.json`.
-2. Install — either as a `.deb` (Ubuntu 24.04 or later):
+2. Install — either as a `.deb` (Ubuntu 24.04 or later): download the newest one from
+   [Releases](https://github.com/jvandevelde/gdrive-linux-sync/releases/latest) and run
+   `sudo apt install ./gdrivesync_*_all.deb` in that folder, or build it yourself:
    ```sh
    sudo apt install python3-pip                 # the build downloads the Python libraries
    ./packaging/build-deb.sh                     # → dist/gdrivesync_<version>_all.deb
@@ -24,7 +26,8 @@ a `.deb` package.
    client, watchdog, …), because Ubuntu's are too old on 24.04. They're kept apart in
    `/usr/lib/gdrivesync` and don't affect other programs;
    `/usr/share/doc/gdrivesync/BUNDLED.txt` lists them. They aren't updated by
-   `apt upgrade`, so rebuild and reinstall now and then to pick up their fixes.
+   `apt upgrade`, so install a newer release (or rebuild) now and then to pick up
+   their fixes.
    …or for development:
    ```sh
    pipx install -e .        # or: python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
@@ -274,3 +277,9 @@ pytest                      # or: python3 -m pytest (with Ubuntu's python3-pytes
 pytest --transfers 4        # the same, with every engine transferring in parallel
 pytest -m slow -s           # 100k-file benchmark
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs all three on every push, builds the
+`.deb`, and runs the suite against the installed package on Ubuntu 24.04 and 26.04. When
+that passes on the default branch, the `.deb` is published as release
+`v<version>.<run number>`. For a new base version, change `__version__` in
+`src/gdrivesync/__init__.py` and `version` in `pyproject.toml`.

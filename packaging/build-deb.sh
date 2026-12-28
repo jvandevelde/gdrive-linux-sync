@@ -11,11 +11,13 @@
 # Needs pip to download the wheels (sudo apt install python3-pip), or set PIP
 # to another one, e.g. PIP=".venv/bin/pip".
 #
+# Set VERSION to override the version from the source (CI adds a build number).
+#
 # Desktop integration stays per user, as with pipx: gdrivesync install-desktop
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$repo/src/gdrivesync/__init__.py")
+version=${VERSION:-$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$repo/src/gdrivesync/__init__.py")}
 [ -n "$version" ] || { echo "can't find __version__" >&2; exit 1; }
 out="$repo/dist"
 stage=$(mktemp -d)
@@ -35,6 +37,7 @@ $pip --version >/dev/null 2>&1 || {
 lib="$pkg/usr/lib/gdrivesync"
 mkdir -p "$lib"
 cp -r "$repo/src/gdrivesync" "$lib/"
+sed -i "s/^__version__ = .*/__version__ = \"$version\"/" "$lib/gdrivesync/__init__.py"
 
 # Read the requirements from pyproject.toml so there is one list to maintain.
 reqs=$(python3 - "$repo/pyproject.toml" <<'EOF'

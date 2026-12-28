@@ -26,7 +26,7 @@ from watchdog.observers import Observer
 
 from gdrivesync.config import TMP_DIRNAME
 from gdrivesync.drive import AuthExpired, InvalidPageToken
-from gdrivesync.engine import FULL_CHECK_KEY, UNREACHABLE, SyncEngine
+from gdrivesync.engine import FULL_CHECK_KEY, UNREACHABLE, MassDeleteError, SyncEngine
 from gdrivesync.state import is_corruption
 
 log = logging.getLogger("gdrivesync.daemon")
@@ -36,6 +36,7 @@ MAX_DELAY_S = 15.0  # ...but never wait longer than this while events keep comin
 FULL_SCAN_S = 600.0  # periodic safety-net scan (inotify can drop events)
 FULL_SCAN_NO_WATCH_S = 60.0  # when inotify isn't available
 MAX_BACKOFF_S = 300.0
+FULL_CHECK_RETRY_S = 600.0  # after a full check that failed
 TRANSFER_BATCH = 200  # transfers a local pass starts before coming back to the loop
 PROBE_MIN_S = 15.0  # while offline: first reconnection attempt…
 PROBE_MAX_S = 60.0  # …backing off to this
@@ -285,6 +286,8 @@ class Daemon:
         except Exception as e:  # noqa: BLE001 — keep the service alive
             if slot is not None and is_corruption(e):
                 self._handle_corruption(slot, e)
+            elif isinstance(e, MassDeleteError):
+                log.error("%s stopped: %s", what, e)  # expected; no traceback
             else:
                 log.exception("%s failed", what)
             return None
@@ -405,6 +408,11 @@ class Daemon:
                 continue
             stats = self._safe(f"[{self._label(eng)}] full check", eng.full_check, slot=slot)
             if stats is None:
+                # Try again before the next one is due, but don't re-list Drive every poll.
+                if self.connection == ONLINE and slot.engine is eng and not slot.disabled:
+                    retry = min(FULL_CHECK_RETRY_S, self.full_check_s)
+                    self._safe("save state", eng.db.set, FULL_CHECK_KEY,
+                               str(now - self.full_check_s + retry), slot=slot)
                 continue
             if stats.changed or stats.errors:
                 log.warning("[%s] full check found differences the change feed missed: %s",

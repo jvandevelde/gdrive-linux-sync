@@ -300,7 +300,7 @@ that pair stops with an error instead of mirroring the deletion locally.
 ### Change-feed recovery and full checks
 
 `SyncEngine.full_check()` takes a fresh start token, lists the pair's whole tree
-(`files.list` for all of My Drive, or a per-folder walk for a subfolder pair), and
+(`files.list` for all of My Drive, or a folder-by-folder walk for a subfolder pair), and
 feeds it to the same `_apply_remote()` used for the change feed — every listed
 item as "current state", every tracked item not listed as "removed". Unchanged
 items are metadata-only no-ops. One guard was needed for this: a tracked item
@@ -508,10 +508,31 @@ recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` byte-compiles
 with `compileall`, `prerm` removes the `__pycache__` directories.
 Desktop integration stays per user (`gdrivesync install-desktop`).
 
+### Deletion safeguards
+
+- **Local folder deletions.** Before trashing the folder on Drive, `_local_deleted()`
+  lists it (`list_subtree`, 40 folders per query) and compares it with the DB. Items
+  edited (md5; `modifiedTime` for Google Docs), added or moved in on Drive since we
+  last synced, and excluded folders, are kept: `_delete_all_but()` recreates the
+  folders holding them, trashes the rest piece by piece, and applies the kept
+  items like any remote change. Shortcuts don't count. With nothing to keep, the
+  folder is still trashed in one call, so it can be restored in one go. If the
+  listing fails, nothing is trashed and the next pass retries.
+- The Drive change may arrive first, while the folder is already gone here:
+  `_parent_deleted_here()` leaves it on the retry list for the local pass to settle.
+- **Mass deletions.** Both directions refuse to remove more than 100 files that are
+  also more than half of the pair. On the Drive side the whole batch is checked before
+  any of it is applied and the page token stays put, so every poll decides afresh:
+  restoring the files clears it. Files already gone locally don't count.
+  While it's held, the pair's local passes stop as well, since uploads could land
+  in a trashed folder. If only the full check sees the deletion, only a full check
+  can clear it (retried every 10 min). The reason is kept in `engine.errors`, so
+  the status icon and Settings show it.
+
 ### Known limitations / later hardening
 
-- Deleting a folder locally trashes the whole Drive folder, even if something in
-  it was edited on Drive meanwhile (recoverable from Drive's trash).
+- Something added or edited on Drive between listing a locally deleted folder and
+  trashing it goes along to Drive's trash (a window of seconds).
 - A tiny race window remains between "local file unchanged?" and overwriting it.
 
 ## Milestones

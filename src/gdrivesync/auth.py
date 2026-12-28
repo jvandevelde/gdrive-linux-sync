@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+import requests
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -11,6 +12,9 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from gdrivesync import config
 
 SCOPES = ["https://www.googleapis.com/auth/drive"]
+# (connect, read) seconds for exchanging the sign-in code for a token. Without a
+# timeout a dead network hangs login for minutes after the browser says "done".
+TOKEN_TIMEOUT_S = (10, 30)
 
 
 class AuthError(RuntimeError):
@@ -24,6 +28,12 @@ def _save(creds: Credentials) -> None:
         f.write(creds.to_json())
 
 
+class _Flow(InstalledAppFlow):
+    def fetch_token(self, **kwargs):
+        kwargs.setdefault("timeout", TOKEN_TIMEOUT_S)
+        return super().fetch_token(**kwargs)
+
+
 def login() -> Credentials:
     """Run the interactive browser login and persist the token."""
     if not config.CLIENT_SECRET_FILE.exists():
@@ -32,10 +42,14 @@ def login() -> Credentials:
             "Create a 'Desktop app' OAuth client in Google Cloud Console "
             "(with the Drive API enabled) and save its JSON there."
         )
-    flow = InstalledAppFlow.from_client_secrets_file(
-        str(config.CLIENT_SECRET_FILE), SCOPES
-    )
-    creds = flow.run_local_server(port=0, open_browser=True)
+    flow = _Flow.from_client_secrets_file(str(config.CLIENT_SECRET_FILE), SCOPES)
+    try:
+        creds = flow.run_local_server(port=0, open_browser=True)
+    except requests.RequestException as e:
+        raise AuthError(
+            f"Signed in, but couldn't reach Google to finish ({type(e).__name__}). "
+            "Check your network connection and run `gdrivesync login` again."
+        ) from e
     _save(creds)
     return creds
 

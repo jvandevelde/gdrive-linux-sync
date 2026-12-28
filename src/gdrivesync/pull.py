@@ -31,9 +31,12 @@ from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, 
 from gdrivesync.state import Item, StateDB
 
 
+LIST_FOLDERS = 40  # folders per listing query (Drive limits how long a query may be)
+
+
 class DriveLike(Protocol):
     def root_id(self) -> str: ...
-    def list_children(self, folder_id: str) -> Iterable[dict]: ...
+    def list_children_of(self, folder_ids: list[str]) -> Iterable[dict]: ...
     def start_page_token(self) -> str: ...
     def list_all(self) -> Iterable[dict]: ...
     def download(self, file_id: str, dest: Path) -> None: ...
@@ -117,15 +120,17 @@ def unchanged_since(prev: Item, st: os.stat_result) -> bool:
 
 
 def list_subtree(client: DriveLike, folder_id: str, excluded: Iterable[str] = ()) -> list[dict]:
-    """Everything below folder_id (one listing call per folder; skips excluded)."""
+    """Everything below folder_id, parents before children. Excluded folders are
+    listed but not entered. One listing call per LIST_FOLDERS folders."""
     excluded = set(excluded)
     out: list[dict] = []
-    stack = [folder_id]
-    while stack:
-        for f in client.list_children(stack.pop()):
+    todo = [folder_id]
+    while todo:
+        batch, todo = todo[:LIST_FOLDERS], todo[LIST_FOLDERS:]
+        for f in client.list_children_of(batch):
             out.append(f)
             if f["mimeType"] == FOLDER_MIME and f["id"] not in excluded:
-                stack.append(f["id"])
+                todo.append(f["id"])
     return out
 
 

@@ -12,7 +12,7 @@ from gdrivesync.drive import (
 # DriveClient methods that talk to Google (fail while offline / signed out).
 _API = {
     "root_id", "start_page_token", "changes_since", "list_all", "list_trashed",
-    "list_children", "find_children", "get_file", "download", "generate_id",
+    "list_children", "list_children_of", "find_children", "get_file", "download", "generate_id",
     "create_folder", "upload_new", "update_content", "update_metadata", "trash", "about",
 }
 
@@ -171,6 +171,9 @@ class FakeDrive:
             copy.deepcopy(f) for f in self.files.values()
             if not f["trashed"] and f["parents"][:1] == [folder_id]
         ]
+
+    def list_children_of(self, folder_ids):
+        return [f for fid in folder_ids for f in self.list_children(fid)]
 
     def find_children(self, parent_id, name):
         return [f for f in self.list_children(parent_id) if f["name"] == name]

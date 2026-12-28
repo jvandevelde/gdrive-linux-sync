@@ -915,7 +915,8 @@ def build_parser() -> argparse.ArgumentParser:
     sy.add_argument("--full", action="store_true",
                     help="compare everything with Drive instead of only recent changes")
     sy.add_argument("--allow-mass-delete", action="store_true",
-                    help="allow trashing many files on Drive that disappeared locally")
+                    help="go ahead with a deletion (here or on Drive) that was held back for "
+                         "removing over half of the files")
     sy.set_defaults(func=cmd_sync)
 
     lg = sub.add_parser("log", help="show the log of operations performed")

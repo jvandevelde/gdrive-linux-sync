@@ -227,13 +227,23 @@ and also appears in the service's journal.
 | Change something on drive.google.com | Applied locally within ~45 s (configurable `poll_interval_s`) |
 | Edit the same file on both sides | Drive's version wins the name; yours is kept as `… (conflicted copy …)` and uploaded too |
 | Edit on one side, delete on the other | The edit wins; the file comes back |
+| Delete a folder in which something was just edited or added on Drive | Those files come back, in their folders; the rest is trashed. Folders you excluded from sync stay on Drive too |
 | Rename/delete a `.gdoc` link file | Renames / trashes the Google Doc |
 
 Safety nets: deleted files go to the desktop trash or Drive's trash, never straight to
-oblivion; the service refuses to sync deletions if the sync folder is missing, or if more
-than half (and over 100) of your files vanish at once — run
-`gdrivesync sync --allow-mass-delete` if that was intentional. Files still being written
-(modified in the last few seconds) are uploaded once they settle.
+oblivion, and the service refuses to sync deletions if the sync folder is missing.
+
+If more than half (and over 100) of a pair's files vanish at once, on either side, the
+deletion is held back and the status icon shows a warning. When they vanished on Drive, that
+pair stops syncing until you decide. Put the files back (on Drive: restore them from its
+trash) and syncing carries on by itself. If you did mean to delete them:
+```sh
+systemctl --user stop gdrivesync
+gdrivesync sync --dry-run --allow-mass-delete    # what would be deleted
+gdrivesync sync --allow-mass-delete
+systemctl --user start gdrivesync
+```
+Files still being written (modified in the last few seconds) are uploaded once they settle.
 
 Interrupted uploads (crash, power loss, network drop) are resumed under the same
 Drive file id, so they never leave duplicates; big uploads and downloads continue

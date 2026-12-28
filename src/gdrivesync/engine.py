@@ -70,8 +70,17 @@ UNREACHABLE = (NetworkError, AuthExpired)
 BATCH_S = 60.0
 
 
+# Keys in SyncEngine.errors while a mass deletion waits for the user's decision.
+REMOTE_DELETE_KEY = "(files deleted on Drive)"
+LOCAL_DELETE_KEY = "(files deleted locally)"
+
+
 class SyncError(RuntimeError):
     pass
+
+
+class MassDeleteError(SyncError):
+    """Refused to mirror a suspiciously large deletion."""
 
 
 @dataclass
@@ -155,6 +164,9 @@ class SyncEngine:
         self.settle_s = settle_s
         self.mass_delete_limit = mass_delete_limit
         self.allow_mass_delete = False
+        # Set while a mass deletion on Drive is held back: "feed", or "full" if
+        # only the full comparison sees it (then only that can clear it).
+        self._remote_blocked: str | None = None
         recorded = db.get("sync_root")
         if recorded and recorded != str(self.root):
             raise SyncError(f"State DB belongs to {recorded!r}, not {str(self.root)!r}.")
@@ -456,12 +468,16 @@ class SyncEngine:
         """Drive rejected our change-feed position: compare everything with
         Drive directly and continue from a fresh position."""
         last = float(self.db.get(FEED_RESET_KEY) or 0)
-        if time.time() - last < FEED_RESET_COOLDOWN_S:
+        if time.time() - last < FEED_RESET_COOLDOWN_S and not self.allow_mass_delete:
             # Rejected again right after a reset: something else is wrong; don't
             # burn API quota re-listing Drive every poll.
             raise SyncError(f"Drive keeps rejecting the change feed ({cause}); not retrying yet.")
         log.warning("[%s] %s — re-checking everything against Drive", self.name or self.root, cause)
-        stats = self.full_check()
+        try:
+            stats = self.full_check()
+        except MassDeleteError:
+            self.db.set(FEED_RESET_KEY, str(time.time()))  # don't re-list every poll
+            raise
         self.db.set(FEED_RESET_KEY, str(time.time()))
         return stats
 
@@ -489,6 +505,7 @@ class SyncEngine:
         latest: dict[str, dict | None] = {f["id"]: f for f in listing if f["id"] != self.root_id}
         for it in self.db.all():
             latest.setdefault(it.file_id, None)  # tracked but gone from Drive
+        self._check_remote_deletions(latest, "full")
         failed = self._apply_remote(latest)
         self.db.set(RETRY_KEY, json.dumps(failed))
         self.db.page_token = token
@@ -514,10 +531,82 @@ class SyncEngine:
             if fid not in latest:
                 latest[fid] = self.client.get_file(fid)
 
+        self._check_remote_deletions(latest, "feed")
         failed = self._apply_remote(latest)
         self.db.set(RETRY_KEY, json.dumps(failed))
         self.db.page_token = new_token
         return self._stats
+
+    def _check_remote_deletions(self, latest: dict[str, dict | None], source: str) -> None:
+        """Refuse to mirror a mass deletion on Drive. Nothing has been applied and
+        the feed position hasn't moved, so this is decided afresh every pass:
+        restoring the files on Drive clears it."""
+        n_files = self.db.count_files()
+        n = 0
+        if not self.allow_mass_delete:
+            n = self._count_remote_deletions(latest, max(self.mass_delete_limit, n_files // 2))
+        if n:
+            self._remote_blocked = source
+            full = " --full" if source == "full" else ""
+            msg = (
+                f"{n} of {n_files} synced files were deleted on Drive. Keeping the local copies, "
+                "and not syncing this folder until you decide: restore the files from Drive's "
+                "trash, or, if you meant to delete them, stop the service and run "
+                f"`gdrivesync sync{full} --allow-mass-delete`."
+            )
+            self._hold(REMOTE_DELETE_KEY, msg)
+        if self._remote_blocked and (source == "full" or self._remote_blocked == "feed"
+                                     or self.allow_mass_delete):
+            self._remote_blocked = None
+            self._ok(REMOTE_DELETE_KEY)
+            self.dirty = True  # local changes made meanwhile weren't synced
+
+    def _count_remote_deletions(self, latest: dict[str, dict | None], limit: int) -> int:
+        """How many local files applying ``latest`` would trash; 0 if within limit."""
+        reachable: dict[str | None, bool] = {self.root_id: True, None: False}
+        reachable.update((fid, False) for fid in self.excluded)
+
+        def synced_folder(fid: str) -> bool:
+            """Will this Drive folder be part of the pair once latest is applied?"""
+            if fid not in reachable:
+                reachable[fid] = False  # in case of a cycle
+                if fid in latest:
+                    reachable[fid] = stays(latest[fid])
+                else:
+                    it = self.db.by_id(fid)
+                    reachable[fid] = it is not None and it.is_folder
+            return reachable[fid]
+
+        def stays(f: dict | None) -> bool:
+            return (f is not None and not f.get("trashed")
+                    and synced_folder((f.get("parents") or [None])[0]))
+
+        gone: dict[str, Item] = {}
+        for fid, f in latest.items():
+            if stays(f) or fid in self.excluded and f is not None and not f.get("trashed"):
+                continue
+            item = self.db.by_id(fid)
+            if item is None:
+                continue
+            gone[fid] = item
+            if item.is_folder:
+                for d in self.db.descendants(item.rel_path):
+                    now = latest.get(d.file_id)
+                    if not (now and now.get("parents") != [d.parent_id] and stays(now)):
+                        gone[d.file_id] = d
+        files = [it for it in gone.values() if not it.is_folder]
+        if len(files) <= limit:
+            return 0
+        # Deleted on both sides: nothing left to protect.
+        n = sum(1 for it in files if os.path.lexists(self._abs(it.rel_path)))
+        return n if n > limit else 0
+
+    def _hold(self, key: str, msg: str) -> None:
+        """Stop the pass and show why (status icon, settings) until it's resolved."""
+        if self.errors.get(key) != msg:
+            self.errors[key] = msg
+            self._notify(key)
+        raise MassDeleteError(msg)
 
     def _apply_remote(self, latest: dict[str, dict | None]) -> list[str]:
         """Apply changes parents-first. Returns ids that failed (retried next pass)."""
@@ -611,10 +700,24 @@ class SyncEngine:
         if parent_rel is None:  # deleted, trashed, or moved out of My Drive
             if item:
                 self._remote_removed(item)
+        elif self._parent_deleted_here(item, f, parent_rel):
+            # The next local pass settles that deletion and keeps this change.
+            if self._remote_failed is not None:
+                self._remote_failed.append(fid)
+            self.dirty = True
         elif item is None:
             yield from self._remote_new(f, parent_rel)
         else:
             yield from self._remote_changed(item, f, parent_rel)
+
+    def _parent_deleted_here(self, item: Item | None, f: dict, parent_rel: str) -> bool:
+        """Is this a change inside a folder that was just deleted locally?"""
+        if item is not None and item.parent_id == f["parents"][0] and (
+            item.is_folder or not self._edited_on_drive(item, f)
+        ):
+            return False  # nothing to put there
+        return (parent_rel != "" and parent_rel not in self._vcreated
+                and not self._abs(parent_rel).is_dir())
 
     def _remote_removed(self, item: Item) -> None:
         if item.is_folder:
@@ -826,6 +929,9 @@ class SyncEngine:
         self.deferred_dirs = set()
         if not self.root.is_dir():
             raise SyncError(f"Sync folder {self.root} is missing; not syncing deletions.")
+        if self._remote_blocked and not self.allow_mass_delete:
+            # E.g. a new file would be uploaded into a trashed folder.
+            raise MassDeleteError(self.errors.get(REMOTE_DELETE_KEY, "waiting for a decision"))
         try:
             self._local_pass(scope)
             self._tasks.wait_all()
@@ -883,6 +989,16 @@ class SyncEngine:
         for it in type_changed:
             self._guard(it.rel_path, self._local_deleted, it)
 
+        # ...unless changes on Drive kept it: what's here now was set aside under
+        # another name (or that failed), so leave the path to the next pass.
+        kept = tuple(it.rel_path for it in type_changed if self.db.by_id(it.file_id))
+        if kept:
+            def in_kept(rel: str) -> bool:
+                return any(rel == k or rel.startswith(k + "/") for k in kept)
+
+            new_dirs = [r for r in new_dirs if not in_kept(r)]
+            new_files = [r for r in new_files if not in_kept(r)]
+
         # 1. New folders, top-down.
         for rel in new_dirs:
             self._guard(rel, self._local_new_folder, rel)
@@ -897,16 +1013,18 @@ class SyncEngine:
             and n_missing > self.mass_delete_limit
             and n_missing > n_files // 2
         ):
-            raise SyncError(
+            self._hold(LOCAL_DELETE_KEY, (
                 f"{n_missing} of {n_files} synced files disappeared locally. Refusing to "
-                "trash them on Drive; run `gdrivesync sync --allow-mass-delete` if intended."
-            )
-        # 3. Deletions (skip items whose parent folder is also gone — trashing
-        #    the folder covers them).
-        gone = set(missing)
+                "trash them on Drive: put them back, or, if you meant to delete them, stop "
+                "the service and run `gdrivesync sync --allow-mass-delete`."
+            ))
+        if dirs is None:  # a scoped pass doesn't see everything that's missing
+            self._ok(LOCAL_DELETE_KEY)
+        # 3. Deletions (skip items whose parent folder is also gone — handling
+        #    the folder covers them, or is retried with them if it fails).
+        gone = set(missing) | {it.rel_path for it in type_changed if it.is_folder}
         for rel in sorted(missing, key=lambda r: r.count("/")):
             if posixpath.dirname(rel) in gone:
-                self.db.delete(missing[rel].file_id)
                 continue
             self._guard(rel, self._local_deleted, missing[rel])
 
@@ -1014,6 +1132,8 @@ class SyncEngine:
         item = self.db.by_path(src_rel)
         if item is None or not self._abs(dest_rel).exists():
             return  # untracked, or our own move already recorded
+        if self._remote_blocked:
+            return  # the scan after it's resolved finds the move
         if self._parent_id(dest_rel) is None:
             return  # destination folder not synced yet; scan will handle as delete+new
         self._guard(dest_rel, self._local_move, item, dest_rel)
@@ -1052,24 +1172,98 @@ class SyncEngine:
         self._stats.moved += 1
 
     def _local_deleted(self, item: Item) -> None:
+        self._barrier()  # uploads in flight get recorded before we compare
+        f = self.client.get_file(item.file_id)
+        alive = f is not None and not f.get("trashed")
         if item.is_folder:
-            self._fx_trash_remote(item.rel_path, item.file_id, "deleted locally")
+            if alive:
+                listing = list_subtree(self.client, item.file_id, self.excluded)
+                keep = self._changed_inside(item, listing)
+                if keep:
+                    self._delete_all_but(item, listing, keep)
+                    return
+            self._trash_deleted(item)
+            return
+        if alive and self._edited_on_drive(item, f):
+            # Edited on Drive since we last synced: the edit wins over the delete.
+            rel = item.rel_path
+            if self._abs(rel).is_dir():
+                self._set_aside(rel)  # a folder took its place
+            if is_google_doc(item.mime_type):
+                st = self._fx_write_link(f, rel)
+            else:
+                st = self._tasks.run(self._download(f, rel))
+            self.db.upsert(make_item(f, rel, st))
+            return
+        self._trash_deleted(item)
+
+    def _trash_deleted(self, item: Item) -> None:
+        self._fx_trash_remote(item.rel_path, item.file_id, "deleted locally")
+        if item.is_folder:
             for d in self.db.descendants(item.rel_path):
                 self.db.delete(d.file_id)
-            self.db.delete(item.file_id)
-            self._stats.trashed_remote += 1
-            return
-        if not is_google_doc(item.mime_type):
-            f = self.client.get_file(item.file_id)
-            if f and not f.get("trashed") and f.get("md5Checksum") != item.md5:
-                # Edited on Drive since we last synced: the edit wins over the delete.
-                if self._abs(item.rel_path).parent.is_dir():
-                    st = self._tasks.run(self._download(f, item.rel_path))
-                    self.db.upsert(make_item(f, item.rel_path, st))
-                    return
-        self._fx_trash_remote(item.rel_path, item.file_id, "deleted locally")
         self.db.delete(item.file_id)
         self._stats.trashed_remote += 1
+
+    @staticmethod
+    def _edited_on_drive(item: Item, f: dict) -> bool:
+        """Has the content changed since we last synced? (Not just name/place.)"""
+        if is_google_doc(item.mime_type):  # no checksum; the time is all there is
+            return f.get("modifiedTime") != item.remote_mtime
+        return f.get("md5Checksum") != item.md5
+
+    def _changed_inside(self, folder: Item, listing: list[dict]) -> set[str]:
+        """Ids in a locally deleted folder that the deletion can't have been about:
+        edited, added or moved in on Drive since we last synced, or never synced
+        here (excluded folders)."""
+        ours = {intent["file_id"] for intent in self.db.all_pending()}  # interrupted uploads
+        keep = set()
+        for f in listing:
+            if f["mimeType"] == SHORTCUT_MIME or f["id"] in ours:
+                continue
+            it = self.db.by_id(f["id"])
+            if (
+                it is None
+                or not it.rel_path.startswith(folder.rel_path + "/")
+                or (not it.is_folder and self._edited_on_drive(it, f))
+            ):
+                keep.add(f["id"])
+        return keep
+
+    def _delete_all_but(self, folder: Item, listing: list[dict], keep: set[str]) -> None:
+        """Finish a local folder deletion, except for what changed on Drive: that
+        comes back, in its folders; everything else is trashed on Drive."""
+        log.warning("%s was deleted here, but %d item(s) in it changed on Drive or were never "
+                    "synced; keeping those", folder.rel_path, len(keep))
+        by_id = {f["id"]: f for f in listing}
+        tracked = {f["id"]: it for f in listing if (it := self.db.by_id(f["id"]))}
+        for d in self.db.descendants(folder.rel_path):
+            if d.file_id not in by_id:
+                self.db.delete(d.file_id)  # moved elsewhere on Drive, or gone there too
+        parents = {folder.file_id}  # folders that must stay to hold what's kept
+        for fid in keep:
+            pid = by_id[fid]["parents"][0]
+            while pid not in parents:
+                parents.add(pid)
+                pid = by_id[pid]["parents"][0]
+
+        if os.path.lexists(self._abs(folder.rel_path)):
+            self._set_aside(folder.rel_path)  # a file took its place
+        self._fx_mkdir(folder.rel_path)
+        for f in listing:  # parents first
+            fid, it = f["id"], tracked.get(f["id"])
+            if it is None or fid in keep or f["parents"][0] not in parents:
+                continue  # not ours to delete / trashed along with its folder
+            if fid in parents:
+                self._fx_mkdir(it.rel_path)
+            else:
+                self._trash_deleted(it)
+        for f in listing:
+            if f["id"] not in keep or f["id"] in self.excluded:
+                continue
+            if f["id"] not in tracked and f["parents"][0] in keep - tracked.keys():
+                continue  # comes with its (also new) folder
+            self._apply_remote_safely(f["id"], f, None)
 
     def _local_new_folder(self, rel: str) -> None:
         parent_id = self._parent_id(rel)

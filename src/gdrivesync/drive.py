@@ -283,6 +283,11 @@ class DriveClient:
         q = f"'{_q(folder_id)}' in parents and trashed = false"
         yield from self._paged_files(q)
 
+    def list_children_of(self, folder_ids: list[str]) -> Iterator[dict]:
+        """Children of several folders with one query (keep it to a few dozen ids)."""
+        parents = " or ".join(f"'{_q(i)}' in parents" for i in folder_ids)
+        yield from self._paged_files(f"({parents}) and trashed = false")
+
     def find_children(self, parent_id: str, name: str) -> list[dict]:
         q = f"'{_q(parent_id)}' in parents and name = '{_q(name)}' and trashed = false"
         return list(self._paged_files(q))

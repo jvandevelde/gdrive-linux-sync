@@ -78,10 +78,14 @@ def _selected_pairs(settings: config.Settings, name: str | None) -> list[config.
 
 def cmd_login(args: argparse.Namespace) -> int:
     from gdrivesync import auth
-    from gdrivesync.drive import DriveClient
+    from gdrivesync.drive import DriveClient, NetworkError
 
     creds = auth.login()
-    user = DriveClient(creds).about()["user"]
+    try:
+        user = DriveClient(creds).about()["user"]
+    except NetworkError as e:  # the sign-in itself is saved; only the check failed
+        print(f"Logged in. (Couldn't show the account: {e})")
+        return 0
     print(f"Logged in as {user['displayName']} <{user['emailAddress']}>")
     return 0
 
@@ -973,13 +977,17 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except Exception as e:  # surface expected problems without a traceback
         from gdrivesync.auth import AuthError
+        from gdrivesync.drive import AuthExpired, NetworkError
         from gdrivesync.engine import SyncError
         from gdrivesync.pairs import PairError
         from gdrivesync.pull import PullError
         from gdrivesync.state import PairBusy
 
-        if isinstance(e, (AuthError, PullError, SyncError, PairError, PairBusy)):
+        if isinstance(e, (AuthError, AuthExpired, NetworkError, PullError, SyncError,
+                          PairError, PairBusy)):
             print(f"error: {e}", file=sys.stderr)
+            if isinstance(e, AuthExpired):
+                print("Sign in again with: gdrivesync login", file=sys.stderr)
             return 1
         raise
 

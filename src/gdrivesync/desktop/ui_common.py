@@ -10,7 +10,12 @@ import shutil
 from dataclasses import dataclass, field
 
 APP_ID = "io.github.jvandevelde.GDriveSync"
-BUS_NAME = APP_ID
+BUS_NAME = APP_ID  # owned by the sync service
+# The windows need IDs of their own: a GTK application whose ID is already a
+# taken bus name hands its launch to that "first instance" (here the service)
+# and quits, so Settings would never open while the service runs.
+SETTINGS_ID = APP_ID + ".Settings"
+TRAY_ID = APP_ID + ".Tray"
 OBJECT_PATH = "/io/github/jvandevelde/GDriveSync"
 INTERFACE = BUS_NAME
 SERVICE_UNIT = "gdrivesync.service"

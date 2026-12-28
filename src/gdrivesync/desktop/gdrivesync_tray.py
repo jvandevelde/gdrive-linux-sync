@@ -26,7 +26,7 @@ except (ValueError, ImportError):
 
 import ui_gio  # noqa: E402
 from ui_common import (  # noqa: E402
-    APP_ID, SERVICE_UNIT, NotificationTracker, cli_command, sentence, short_time, summarize,
+    TRAY_ID, SERVICE_UNIT, NotificationTracker, cli_command, sentence, short_time, summarize,
 )  # noqa: E402
 
 REFRESH_S = 10
@@ -178,7 +178,7 @@ class Tray:
 
 class TrayApp(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID + ".Tray", flags=Gio.ApplicationFlags.FLAGS_NONE)
+        super().__init__(application_id=TRAY_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.tray = None
 
     def do_activate(self):

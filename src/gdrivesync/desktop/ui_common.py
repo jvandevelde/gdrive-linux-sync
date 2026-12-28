@@ -20,6 +20,19 @@ OBJECT_PATH = "/io/github/jvandevelde/GDriveSync"
 INTERFACE = BUS_NAME
 SERVICE_UNIT = "gdrivesync.service"
 
+# Full-colour status icons in desktop/icons/ (see packaging/tray-icons.py);
+# "syncing" is animated through SYNC_FRAMES frames. The symbolic ICONS below
+# stay for the settings window and notifications, which use GNOME's style.
+SYNC_FRAMES = 8
+SYNC_FRAME_MS = 110
+
+
+def tray_icon(state: str, frame: int = 0) -> str:
+    if state == "syncing":
+        return f"gdrivesync-syncing-{frame % SYNC_FRAMES}"
+    return f"gdrivesync-{state}"
+
+
 ICONS = {
     "synced": "emblem-ok-symbolic",
     "syncing": "emblem-synchronizing-symbolic",

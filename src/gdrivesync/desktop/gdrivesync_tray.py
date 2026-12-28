@@ -26,11 +26,21 @@ except (ValueError, ImportError):
 
 import ui_gio  # noqa: E402
 from ui_common import (  # noqa: E402
-    TRAY_ID, SERVICE_UNIT, NotificationTracker, cli_command, sentence, short_time, summarize,
+    SYNC_FRAME_MS, SYNC_FRAMES, TRAY_ID, SERVICE_UNIT, NotificationTracker, cli_command,
+    sentence, short_time, summarize, tray_icon,
 )  # noqa: E402
 
 REFRESH_S = 10
 RECENT_ITEMS = 8
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+
+
+def animations_enabled() -> bool:
+    """GNOME's "Reduce animation" switch (Accessibility) turns the spinning off."""
+    source = Gio.SettingsSchemaSource.get_default()
+    if source is None or source.lookup("org.gnome.desktop.interface", True) is None:
+        return True
+    return Gio.Settings.new("org.gnome.desktop.interface").get_boolean("enable-animations")
 
 
 class Tray:
@@ -41,14 +51,19 @@ class Tray:
         self.state: dict | None = None
         self.summary = summarize(None)
         self._layout_key = None  # rebuild the menu only when its shape changes
+        self.coloured = os.path.isdir(ICON_DIR)  # else GNOME's symbolic icons
+        self.frame = 0
+        self._spin = None  # GLib source turning the syncing arrows
 
         self.menu = Gtk.Menu()
         self.indicator = None
         if AppIndicator is not None:
             self.indicator = AppIndicator.Indicator.new(
-                "gdrivesync", self.summary.icon,
+                "gdrivesync", self.icon_name(),
                 AppIndicator.IndicatorCategory.APPLICATION_STATUS,
             )
+            if self.coloured:
+                self.indicator.set_icon_theme_path(ICON_DIR)
             self.indicator.set_title("Google Drive Sync")
             self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
             self.indicator.set_menu(self.menu)
@@ -77,9 +92,32 @@ class Tray:
         self.summary = summarize(state)
         for title, body in self.tracker.update(state):
             ui_gio.notify(title, body, self.summary.icon)
-        if self.indicator is not None:
-            self.indicator.set_icon_full(self.summary.icon, self.summary.label)
+        self._show_icon()
         self._build_menu()
+
+    # -------------------------------------------------- icon
+    def icon_name(self) -> str:
+        if not self.coloured:
+            return self.summary.icon
+        return tray_icon(self.summary.state, self.frame)
+
+    def _show_icon(self):
+        spinning = (self.coloured and self.indicator is not None
+                    and self.summary.state == "syncing" and animations_enabled())
+        if spinning and self._spin is None:
+            self._spin = GLib.timeout_add(SYNC_FRAME_MS, self._next_frame)
+        elif not spinning and self._spin is not None:
+            GLib.source_remove(self._spin)
+            self._spin = None
+        if not spinning:
+            self.frame = 0
+        if self.indicator is not None:
+            self.indicator.set_icon_full(self.icon_name(), self.summary.label)
+
+    def _next_frame(self):
+        self.frame = (self.frame + 1) % SYNC_FRAMES
+        self.indicator.set_icon_full(self.icon_name(), self.summary.label)
+        return True
 
     # -------------------------------------------------- menu
     def _layout(self):

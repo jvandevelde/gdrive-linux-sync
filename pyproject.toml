@@ -25,7 +25,7 @@ gdrivesync = "gdrivesync.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-gdrivesync = ["desktop/*"]
+gdrivesync = ["desktop/*", "desktop/icons/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -269,7 +269,8 @@ def remove_local_copy(path: str) -> None:
     confirm(
         f"Remove the local copy of “{name}”?",
         "The folder stays on Google Drive but is no longer synced to this computer. "
-        "Anything inside that hasn't been uploaded yet is uploaded first. "
+        "Anything inside that hasn't been uploaded yet is uploaded first; "
+        "ignored files, which are never uploaded, go to the trash. "
         f"To get it back: gdrivesync exclude remove '{path}'",
         "Remove local copy",
         go,

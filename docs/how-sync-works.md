@@ -13,7 +13,10 @@
 | Rename/delete a `.gdoc` link file | Renames / trashes the Google Doc |
 
 Safety nets: deleted files go to the desktop trash or Drive's trash, never straight to
-oblivion, and the service refuses to sync deletions if the sync folder is missing.
+oblivion. A file only counts as deleted if it's really gone: ignored files, folders that
+can't be read, and folders replaced by a symbolic link are left alone on Drive (the last two
+show up as problems). A pair stops syncing while its folder is missing, or is a different
+folder with files missing from it, such as the empty mount point of a disk that isn't mounted.
 
 If a large share of a pair's files vanish at once, the deletion is held back until you
 decide: see [Many files deleted at once](troubleshooting.md#many-files-deleted-at-once).

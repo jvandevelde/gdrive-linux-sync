@@ -288,8 +288,11 @@ that pair stops with an error instead of mirroring the deletion locally.
 
 - **Newly excluded, still synced locally:** if everything inside is on Drive
   (no untracked files, no unsynced edits), the local copy is deleted (not trashed —
-  it's all on Drive) and its DB rows dropped. Otherwise it's retried next pass,
-  after the pending changes have been uploaded.
+  it's all on Drive) and its DB rows dropped. Files that aren't on Drive as they are
+  here (ignored files, symlinks) go to the desktop trash instead. Until the rows are
+  dropped, files missing from the folder never count as local deletions, so an
+  interrupted removal can't trash them on Drive. If something isn't on Drive yet, it's all
+  retried next pass, after the pending changes have been uploaded.
 - The local path an excluded folder would occupy is remembered
   (`kv.excluded_paths`, updated when it's renamed/moved on Drive). The local scan
   skips that path, so a local folder of the same name is never uploaded as a
@@ -529,7 +532,23 @@ Desktop integration stays per user (`gdrivesync install-desktop`).
   can clear it (retried every 10 min). The reason is kept in `engine.errors`, so
   the status icon and Settings show it.
 
+- **Only what's really gone.** The scan leaves out ignored, unreadable and symlinked
+  paths, so absence from it proves nothing. `_really_missing()` counts a tracked item as
+  deleted only if it isn't ignored and `lstat` says it doesn't exist, and never below a
+  folder that was itself kept. Unreadable folders and symlinks are reported in
+  `engine.errors`; Drive changes aren't written through a symlink but retried.
+  Ignore rules apply to local changes only: matching Drive files are still downloaded.
+- **Swapped sync folder.** `_check_root()` runs before every pass in both directions. It
+  compares the folder's inode and mount-point status with those of the last sync
+  (`kv.root_identity`); if they differ *and* tracked files are missing, the pair is held
+  like a mass deletion. If nothing is missing (restored backup, new disk), the new
+  identity is recorded. Blocking downloads matters too: files fetched into an empty
+  mount point would look deleted once the disk is back.
+
 ### Known limitations / later hardening
+
+- A disk mounted on a folder *inside* a sync folder isn't recognised when it's unmounted;
+  only the mass-deletion limit applies there.
 
 - Something added or edited on Drive between listing a locally deleted folder and
   trashing it goes along to Drive's trash (a window of seconds).

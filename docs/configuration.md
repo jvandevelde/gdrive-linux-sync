@@ -17,3 +17,5 @@ migrated automatically to a pair called "My Drive".
 
 Ignored by default: `*.part *.swp *.tmp *~ ~$* .~lock.*# .#* .goutputstream-* .directory`.
 Add your own patterns (gitignore-style) to `~/.config/gdrivesync/ignore`.
+
+All commands and options are in the [Command reference](cli.md).

@@ -42,6 +42,7 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 | [Installation](docs/installation.md) | Google Cloud setup, installing, choosing folders, running the service |
 | [Desktop integration](docs/desktop.md) | Files emblems and menus, status icon, settings window |
 | [Configuration](docs/configuration.md) | Selective sync, ignore patterns, polling, parallel transfers |
+| [Command reference](docs/cli.md) | Every `gdrivesync` command and its options |
 | [How sync works](docs/how-sync-works.md) | What happens on edits, deletes, conflicts and missed changes |
 | [Dry run and logs](docs/dry-run-and-logs.md) | Previewing changes, the operation log, the service log |
 | [Troubleshooting](docs/troubleshooting.md) | Sign-in problems, held-back deletions, duplicates, rebuilding sync state |

@@ -288,8 +288,11 @@ that pair stops with an error instead of mirroring the deletion locally.
 
 - **Newly excluded, still synced locally:** if everything inside is on Drive
   (no untracked files, no unsynced edits), the local copy is deleted (not trashed —
-  it's all on Drive) and its DB rows dropped. Otherwise it's retried next pass,
-  after the pending changes have been uploaded.
+  it's all on Drive) and its DB rows dropped. Files that aren't on Drive as they are
+  here (ignored files, symlinks) go to the desktop trash instead. Until the rows are
+  dropped, files missing from the folder never count as local deletions, so an
+  interrupted removal can't trash them on Drive. If something isn't on Drive yet, it's all
+  retried next pass, after the pending changes have been uploaded.
 - The local path an excluded folder would occupy is remembered
   (`kv.excluded_paths`, updated when it's renamed/moved on Drive). The local scan
   skips that path, so a local folder of the same name is never uploaded as a

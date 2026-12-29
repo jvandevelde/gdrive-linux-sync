@@ -21,7 +21,6 @@ import logging
 import mimetypes
 import os
 import posixpath
-import shutil
 import stat as statmod
 import time
 from collections.abc import Callable, Iterable
@@ -303,13 +302,42 @@ class SyncEngine:
             trash_local(self.root / rel)
         self._op("trash_local", rel, reason=reason)
 
-    def _fx_delete_local(self, rel: str, reason: str) -> None:
+    def _fx_delete_local(self, rel: str, synced: dict[str, Item], reason: str) -> None:
+        """Delete a folder's local copy. Only the files in ``synced`` that are
+        still as we left them are deleted for good (they're on Drive); whatever
+        else is in there goes to the trash, in its folder."""
         self._barrier()
-        if self.dry_run:
-            self._vgone.add(rel)
-        else:
-            shutil.rmtree(self.root / rel)
+        leftovers = False
+        for path, dirs, files in os.walk(self._abs(rel), topdown=False):
+            sub = os.path.relpath(path, self._abs(rel))
+            prefix = rel if sub == "." else f"{rel}/{sub}"
+            for name in files:
+                p, it = Path(path, name), synced.get(f"{prefix}/{name}")
+                try:
+                    st = p.lstat()
+                    if it and statmod.S_ISREG(st.st_mode) and unchanged_since(it, st):
+                        if not self.dry_run:
+                            p.unlink()
+                    else:
+                        leftovers = True
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    leftovers = True
+            if self.dry_run:
+                leftovers = leftovers or any(Path(path, d).is_symlink() for d in dirs)
+                continue
+            try:
+                os.rmdir(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                leftovers = True  # not empty
         self._op("delete_local", rel, reason=reason)
+        if leftovers:
+            self._fx_trash_local(rel, "excluded from sync; these files aren't on Drive")
+        elif self.dry_run:
+            self._vgone.add(rel)
 
     def _new_id(self) -> str:
         if self.dry_run:
@@ -595,11 +623,12 @@ class SyncEngine:
     def _really_missing(self, tracked: dict[str, Item], found: dict) -> dict[str, Item]:
         """The tracked items that were deleted (or moved) locally. The scan also
         leaves out what's ignored, unreadable or replaced by a symlink; that must
-        never count as a deletion."""
+        never count as a deletion. Nor does anything missing from a folder that's
+        being excluded: removing its local copy may have been interrupted."""
         missing: dict[str, Item] = {}
-        kept: set[str] = set()
+        kept: set[str] = {it.rel_path for fid in self.excluded if (it := self.db.by_id(fid))}
         for rel in sorted((r for r in tracked if r not in found), key=lambda r: r.count("/")):
-            if (posixpath.dirname(rel) in kept or self.rules.ignored(rel)
+            if (rel in kept or posixpath.dirname(rel) in kept or self.rules.ignored(rel)
                     or not self._gone(rel)):
                 kept.add(rel)
             else:
@@ -1008,7 +1037,7 @@ class SyncEngine:
                 )
                 return False
         if base.exists() and not linked:
-            self._fx_delete_local(item.rel_path, "excluded from sync; still on Drive")
+            self._fx_delete_local(item.rel_path, tracked, "excluded from sync; still on Drive")
         for it in tracked.values():
             self.db.delete(it.file_id)
         self.db.delete(item.file_id)

@@ -3,6 +3,8 @@
 A Dropbox-style Google Drive sync client for Ubuntu/GNOME, with Nautilus
 integration. Personal-use tool.
 
+Proposed additions: [encrypted pairs](design-encrypted-pairs.md).
+
 ## Scope (v1)
 
 | In scope | Out of scope (for now) |

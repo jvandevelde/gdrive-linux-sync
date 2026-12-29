@@ -15,7 +15,7 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 
 1. Create a Google OAuth client of type **Desktop app** and save its JSON as
    `~/.config/gdrivesync/client_secret.json`
-   ([step by step](docs/installation.md#1-create-a-google-oauth-client)).
+   ([step by step](docs/google-oauth.md)).
 2. On Ubuntu 24.04 or later, download the newest `.deb` from
    [Releases](https://github.com/jvandevelde/gdrive-linux-sync/releases/latest) and install it:
    ```sh
@@ -39,7 +39,8 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 
 | Page | What's in it |
 |---|---|
-| [Installation](docs/installation.md) | Google Cloud setup, installing, choosing folders, running the service |
+| [Installation](docs/installation.md) | Installing, choosing folders, running the service |
+| [Google OAuth client](docs/google-oauth.md) | Creating your Google sign-in client: Personal mode, or a published app |
 | [Desktop integration](docs/desktop.md) | Files emblems and menus, status icon, settings window |
 | [Configuration](docs/configuration.md) | Selective sync, ignore patterns, polling, parallel transfers |
 | [Command reference](docs/cli.md) | Every `gdrivesync` command and its options |

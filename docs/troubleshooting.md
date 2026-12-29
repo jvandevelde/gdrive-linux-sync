@@ -9,7 +9,7 @@ No network? The status icon says *Can't reach Google Drive*, changes wait, and s
 resumes by itself when the connection is back.
 
 If Google stops accepting your sign-in (e.g. after 7 days in
-["Testing" mode](installation.md#1-create-a-google-oauth-client)), it says *Sign in to
+["Testing" mode](google-oauth.md#switching-an-existing-setup)), it says *Sign in to
 Google Drive again*: run `gdrivesync login` (or Settings → Account) and the service carries
 on, no restart needed.
 

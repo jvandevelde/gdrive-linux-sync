@@ -2,17 +2,13 @@
 
 ## 1. Create a Google OAuth client
 
-gdrivesync signs in with your own Google OAuth client. In
-[Google Cloud Console](https://console.cloud.google.com/):
+gdrivesync signs in with your own Google OAuth client, which is free and takes a few minutes
+to create. Follow [Setting up the Google OAuth client](google-oauth.md), which covers
+Google's Personal mode (the simplest) and publishing an app to production. You end up with
+a JSON file saved as `~/.config/gdrivesync/client_secret.json`.
 
-1. Create a project and enable the **Google Drive API**.
-2. Configure the OAuth consent screen (External, add yourself as a test user).
-3. Create an OAuth client of type **Desktop app** and download the JSON to
-   `~/.config/gdrivesync/client_secret.json`.
-
-> Note: with the consent screen in "Testing" mode, refresh tokens expire after
-> 7 days. Publishing the app to "In production" (unverified is fine for
-> personal use) avoids that; you'll just see an "unverified app" warning once.
+> An app left in Google's "Testing" mode makes you sign in again every 7 days. Both ways
+> on that page avoid it.
 
 ## 2. Install the package
 

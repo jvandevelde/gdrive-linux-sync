@@ -26,7 +26,7 @@ with 2 if some items failed; run them again to retry. Mistyped options also exit
 ### `login`
 
 Sign in to Google Drive. Needs the OAuth client from
-[Installation](installation.md#1-create-a-google-oauth-client). A running service picks up
+[Setting up the Google OAuth client](google-oauth.md). A running service picks up
 the new sign-in by itself.
 
 ### `logout`

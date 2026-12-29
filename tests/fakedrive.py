@@ -19,6 +19,7 @@ _API = {
 
 class FakeDrive:
     def __init__(self):
+        # Loop over a list() of it: parallel transfers add files meanwhile.
         self.files: dict[str, dict] = {}
         self.content: dict[str, bytes] = {}
         self.changelog: list[str] = []
@@ -99,7 +100,7 @@ class FakeDrive:
     def live(self):
         """{path: content-or-'dir'} for every non-trashed item reachable from root."""
         out = {}
-        for fid, f in self.files.items():
+        for fid, f in list(self.files.items()):
             g, ok = f, True
             while True:
                 if g["trashed"]:
@@ -149,11 +150,11 @@ class FakeDrive:
         return changes, str(len(self.changelog))
 
     def list_all(self):
-        return [copy.deepcopy(f) for f in self.files.values() if not f["trashed"]]
+        return [copy.deepcopy(f) for f in list(self.files.values()) if not f["trashed"]]
 
     def list_trashed(self):
         out = []
-        for f in self.files.values():
+        for f in list(self.files.values()):
             g, trashed = f, False
             while g is not None:  # trashed itself, or inside a trashed folder
                 if g["trashed"]:
@@ -168,7 +169,7 @@ class FakeDrive:
 
     def list_children(self, folder_id):
         return [
-            copy.deepcopy(f) for f in self.files.values()
+            copy.deepcopy(f) for f in list(self.files.values())
             if not f["trashed"] and f["parents"][:1] == [folder_id]
         ]
 

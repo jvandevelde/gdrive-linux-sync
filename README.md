@@ -243,7 +243,10 @@ and also appears in the service's journal.
 | Rename/delete a `.gdoc` link file | Renames / trashes the Google Doc |
 
 Safety nets: deleted files go to the desktop trash or Drive's trash, never straight to
-oblivion, and the service refuses to sync deletions if the sync folder is missing.
+oblivion. A file only counts as deleted if it's really gone: ignored files, folders that
+can't be read, and folders replaced by a symbolic link are left alone on Drive (the last two
+show up as problems). A pair stops syncing while its folder is missing, or is a different
+folder with files missing from it, such as the empty mount point of a disk that isn't mounted.
 
 If more than half (and over 100) of a pair's files vanish at once, on either side, the
 deletion is held back and the status icon shows a warning. When they vanished on Drive, that
@@ -268,7 +271,9 @@ resumes by itself when the connection is back. If Google stops accepting your si
 duplicates from other causes: `gdrivesync doctor` (add `--fix` to trash them).
 
 Ignored by default: `*.part *.swp *.tmp *~ ~$* .~lock.*# .#* .goutputstream-* .directory`.
-Add your own patterns (gitignore-style) to `~/.config/gdrivesync/ignore`.
+Add your own patterns (gitignore-style) to `~/.config/gdrivesync/ignore`. Ignoring only
+stops local changes from being uploaded: files that are already on Drive stay there, and
+are still downloaded. To keep a folder off this computer, use `gdrivesync exclude`.
 
 ## Tests
 

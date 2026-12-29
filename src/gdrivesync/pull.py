@@ -26,11 +26,12 @@ from gdrivesync.config import BUILTIN_IGNORES, TMP_DIRNAME
 from gdrivesync.drive import (
     FOLDER_MIME, SHORTCUT_MIME, AuthExpired, NetworkError, is_google_doc,
 )
-from gdrivesync.localfs import IgnoreRules, is_dir_stat, scan, trash_local
+from gdrivesync.localfs import IgnoreRules, folder_identity, is_dir_stat, scan, trash_local
 from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, to_local, to_remote
 from gdrivesync.state import Item, StateDB
 
 
+ROOT_IDENTITY_KEY = "root_identity"  # localfs.folder_identity() of the sync folder
 LIST_FOLDERS = 40  # folders per listing query (Drive limits how long a query may be)
 
 
@@ -244,6 +245,7 @@ def pull(
         clean_tmp(tmp)  # keeps recent partial downloads of an interrupted run
         tmp.mkdir(exist_ok=True)
         db.set("sync_root", str(root))
+        db.set(ROOT_IDENTITY_KEY, folder_identity(root))
         db.set("root_id", root_id)
 
     seen: set[str] = set()
@@ -517,7 +519,9 @@ def _reconcile_existing(
     def excluded_path(rel: str) -> bool:
         return any(rel == e or rel.startswith(e + "/") for e in excluded_rels)
 
-    found = {r: st for r, st in scan(root, rules).items() if not excluded_path(r)}
+    unreadable: dict[str, OSError] = {}
+    found = {r: st for r, st in scan(root, rules, unreadable=unreadable).items()
+             if not excluded_path(r)}
     removed: set[str] = set()
 
     def remove(rel: str, reason: str, bucket: list[str]) -> None:
@@ -570,6 +574,7 @@ def _reconcile_existing(
     # Folders deleted on Drive whose contents all matched: remove them too.
     for rel in sorted(trashed_dirs, key=lambda r: r.count("/"), reverse=True):
         rest = [r for r in found if r.startswith(rel + "/") and r not in removed]
+        rest += [r for r in unreadable if (r + "/").startswith(rel + "/")]
         if not rest:
             remove(rel, "deleted on Drive (found in Drive's trash)", res.deleted_on_drive)
 

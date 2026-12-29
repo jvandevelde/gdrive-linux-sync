@@ -62,19 +62,30 @@ def scan(
     rules: IgnoreRules,
     dirs: Iterable[str] | None = None,
     descend: Callable[[str], bool] | None = None,
+    unreadable: dict[str, OSError] | None = None,
 ) -> dict[str, os.stat_result]:
     """Every non-ignored regular file and directory under root, keyed by relative
     path. Symlinks and special files are skipped.
 
     With ``dirs`` (relative folders, "" = root), only the entries directly inside
     those folders, going deeper only into subfolders for which ``descend(rel)``
-    is true (e.g. new folders, whose contents are all new)."""
+    is true (e.g. new folders, whose contents are all new).
+
+    What can't be read is left out, and added to ``unreadable`` with the reason:
+    being absent from the result doesn't mean it's gone."""
     out: dict[str, os.stat_result] = {}
+
+    def skip(rel: str, e: OSError) -> None:
+        if unreadable is not None:
+            unreadable[rel] = e
 
     def walk(path: str, prefix: str) -> None:
         try:
             entries = list(os.scandir(path))
-        except (FileNotFoundError, NotADirectoryError, PermissionError):
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as e:
+            skip(prefix.rstrip("/"), e)
             return
         for e in entries:
             rel = prefix + e.name
@@ -83,6 +94,9 @@ def scan(
             try:
                 st = e.stat(follow_symlinks=False)
             except FileNotFoundError:
+                continue
+            except OSError as e:
+                skip(rel, e)
                 continue
             if stat.S_ISDIR(st.st_mode):
                 out[rel] = st
@@ -97,6 +111,25 @@ def scan(
         for d in dirs:
             walk(os.path.join(root, d) if d else str(root), d + "/" if d else "")
     return out
+
+
+def is_gone(path: str | os.PathLike) -> bool:
+    """Is there certainly nothing at path? False if that can't be determined
+    (e.g. no permission to look inside its folder)."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def folder_identity(root: Path) -> str:
+    """Tells a sync folder apart from another one at the same path, such as the
+    empty mount point left behind when its disk isn't mounted. (Not the device
+    number: that can change on every boot.)"""
+    return f"{os.stat(root).st_ino}:{int(os.path.ismount(root))}"
 
 
 def is_dir_stat(st: os.stat_result) -> bool:

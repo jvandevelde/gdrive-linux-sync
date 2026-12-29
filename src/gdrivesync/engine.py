@@ -33,10 +33,13 @@ from gdrivesync.config import BUILTIN_IGNORES, TMP_DIRNAME
 from gdrivesync.drive import (
     FOLDER_MIME, SHORTCUT_MIME, AuthExpired, InvalidPageToken, NetworkError, is_google_doc,
 )
-from gdrivesync.localfs import IgnoreRules, is_dir_stat, scan, trash_local
+from gdrivesync.localfs import (
+    IgnoreRules, folder_identity, is_dir_stat, is_gone, scan, trash_local,
+)
 from gdrivesync.oplog import OpLog
 from gdrivesync.names import DEFAULT_STUB_EXT, DOC_STUB_EXT, dedupe, stub_name, to_local, to_remote
 from gdrivesync.pull import (
+    ROOT_IDENTITY_KEY,
     PullError,
     clean_tmp,
     conflict_name,
@@ -73,6 +76,8 @@ BATCH_S = 60.0
 # Keys in SyncEngine.errors while a mass deletion waits for the user's decision.
 REMOTE_DELETE_KEY = "(files deleted on Drive)"
 LOCAL_DELETE_KEY = "(files deleted locally)"
+# ...or while the sync folder looks like a different, emptier one.
+ROOT_KEY = "(sync folder)"
 
 
 class SyncError(RuntimeError):
@@ -185,6 +190,8 @@ class SyncEngine:
         self.deferred_dirs: set[str] = set()
         # rel_path -> last error, for status reporting (D-Bus later).
         self.errors: dict[str, str] = {}
+        # Those of them that are about paths the local scan had to skip.
+        self._unscannable: set[str] = set()
         self._stats = PassStats()
 
     # ================================================================ helpers
@@ -488,6 +495,7 @@ class SyncEngine:
         local edits are kept, conflicts become conflicted copies, and unchanged
         files aren't re-downloaded."""
         self._stats = PassStats()
+        self._check_root()
         # Take the new position first so nothing changing during the listing is lost.
         token = self.client.start_page_token()
         drive_root = self.client.root_id()
@@ -516,6 +524,7 @@ class SyncEngine:
         """Apply a batch from the Drive change feed (which may be shared between
         pairs — anything outside this pair's folder is ignored)."""
         self._stats = PassStats()
+        self._check_root()
         latest: dict[str, dict | None] = {}
         for c in changes:
             latest[c["fileId"]] = None if c.get("removed") else c.get("file")
@@ -536,6 +545,85 @@ class SyncEngine:
         self.db.set(RETRY_KEY, json.dumps(failed))
         self.db.page_token = new_token
         return self._stats
+
+    def _check_root(self) -> None:
+        """Refuse to sync, in either direction, if the sync folder is missing or
+        has been swapped for one without our files — typically the empty mount
+        point of a disk that isn't mounted. Missing files there weren't deleted,
+        and anything downloaded there would "vanish" once the disk is back."""
+        if not self.root.is_dir():
+            raise SyncError(f"Sync folder {self.root} is missing; not syncing it.")
+        identity = folder_identity(self.root)
+        recorded = self.db.get(ROOT_IDENTITY_KEY)
+        if identity != recorded:
+            if self.allow_mass_delete:
+                swapped = False
+            elif recorded is None:  # synced by a version that didn't record it
+                swapped = self.db.count_files() > 0 and not any(
+                    n != TMP_DIRNAME for n in os.listdir(self.root))
+            else:
+                swapped = any(not it.is_folder and self._gone(it.rel_path)
+                              for it in self.db.all())
+            if swapped:
+                self._hold(ROOT_KEY, (
+                    f"{self.root} isn't the folder that was synced before, and files are "
+                    "missing from it. Is its disk mounted? Not syncing this folder until "
+                    "they're back. If you replaced it on purpose and want the missing files "
+                    "deleted on Drive too, stop the service and run "
+                    "`gdrivesync sync --allow-mass-delete`."
+                ))
+            self.db.set(ROOT_IDENTITY_KEY, identity)
+        if ROOT_KEY in self.errors:
+            self._ok(ROOT_KEY)
+            self.dirty = True  # local changes made meanwhile weren't synced
+
+    def _gone(self, rel: str) -> bool:
+        """Is rel certainly not on disk any more?"""
+        if any(rel == g or rel.startswith(g + "/") for g in self._vgone):
+            return True
+        return is_gone(self._abs(rel))
+
+    def _symlink_above(self, rel: str) -> str | None:
+        """The topmost part of rel (or rel itself) that is a symlink, if any."""
+        parts = rel.split("/") if rel else []
+        for i in range(1, len(parts) + 1):
+            p = "/".join(parts[:i])
+            if self._abs(p).is_symlink():
+                return p
+        return None
+
+    def _really_missing(self, tracked: dict[str, Item], found: dict) -> dict[str, Item]:
+        """The tracked items that were deleted (or moved) locally. The scan also
+        leaves out what's ignored, unreadable or replaced by a symlink; that must
+        never count as a deletion."""
+        missing: dict[str, Item] = {}
+        kept: set[str] = set()
+        for rel in sorted((r for r in tracked if r not in found), key=lambda r: r.count("/")):
+            if (posixpath.dirname(rel) in kept or self.rules.ignored(rel)
+                    or not self._gone(rel)):
+                kept.add(rel)
+            else:
+                missing[rel] = tracked[rel]
+        return missing
+
+    def _report_unscannable(self, unreadable: dict[str, OSError], tracked: dict[str, Item],
+                            found: dict, full: bool) -> None:
+        """Show what isn't being synced because the scan had to skip it."""
+        problems: dict[str, Exception] = dict(unreadable)
+        for rel in tracked:
+            if rel not in found and not self.rules.ignored(rel):
+                if (link := self._symlink_above(rel)) is not None:
+                    problems[link] = SyncError(
+                        "replaced by a symbolic link, which isn't synced; keeping it on Drive")
+        for rel, e in problems.items():
+            self._fail(rel or ".", e)
+        now = {rel or "." for rel in problems}
+        if full:  # a scoped pass doesn't see everything
+            for rel in self._unscannable - now:
+                self._ok(rel)
+            self._unscannable = now
+        else:
+            self._unscannable |= now
 
     def _check_remote_deletions(self, latest: dict[str, dict | None], source: str) -> None:
         """Refuse to mirror a mass deletion on Drive. Nothing has been applied and
@@ -705,6 +793,8 @@ class SyncEngine:
             if self._remote_failed is not None:
                 self._remote_failed.append(fid)
             self.dirty = True
+        elif (link := self._symlink_above(parent_rel)) is not None:
+            raise SyncError(f"{link} is a symbolic link; not syncing changes inside it")
         elif item is None:
             yield from self._remote_new(f, parent_rel)
         else:
@@ -897,7 +987,13 @@ class SyncEngine:
         later) if it holds anything not yet on Drive."""
         base = self._abs(item.rel_path)
         tracked = {it.rel_path: it for it in self.db.descendants(item.rel_path)}
-        local = scan(base, self.rules) if base.is_dir() else {}
+        linked = self._symlink_above(item.rel_path) is not None  # not our copy: leave it
+        unreadable: dict[str, OSError] = {}
+        local = (scan(base, self.rules, unreadable=unreadable)
+                 if base.is_dir() and not linked else {})
+        if unreadable:
+            log.warning("not excluding %s yet: can't read all of it", item.rel_path)
+            return False
         for sub, st in local.items():
             rel = f"{item.rel_path}/{sub}"
             it = tracked.get(rel)
@@ -911,7 +1007,7 @@ class SyncEngine:
                     item.rel_path, rel,
                 )
                 return False
-        if base.exists():
+        if base.exists() and not linked:
             self._fx_delete_local(item.rel_path, "excluded from sync; still on Drive")
         for it in tracked.values():
             self.db.delete(it.file_id)
@@ -927,8 +1023,7 @@ class SyncEngine:
         a later full pass (the default)."""
         self._stats = PassStats()
         self.deferred_dirs = set()
-        if not self.root.is_dir():
-            raise SyncError(f"Sync folder {self.root} is missing; not syncing deletions.")
+        self._check_root()
         if self._remote_blocked and not self.allow_mass_delete:
             # E.g. a new file would be uploaded into a trashed folder.
             raise MassDeleteError(self.errors.get(REMOTE_DELETE_KEY, "waiting for a decision"))
@@ -946,13 +1041,15 @@ class SyncEngine:
         now = time.time()
         batch_start, started0 = time.monotonic(), self._tasks.started
         excluded_paths = list(self._excluded_paths().values())
+        unreadable: dict[str, OSError] = {}
         if scope is None or self.dry_run:
             dirs = None
-            found = scan(self.root, self.rules)
+            found = scan(self.root, self.rules, unreadable=unreadable)
             tracked = {it.rel_path: it for it in self.db.all()}
         else:
             dirs = self._scope_dirs(scope, excluded_paths)
-            found = scan(self.root, self.rules, dirs, descend=self._untracked_folder)
+            found = scan(self.root, self.rules, dirs, descend=self._untracked_folder,
+                         unreadable=unreadable)
             tracked = {it.rel_path: it for d in dirs for it in self.db.in_dir(d)}
             for rel, it in list(tracked.items()):
                 if it.is_folder and (rel not in found or not is_dir_stat(found[rel])):
@@ -972,9 +1069,8 @@ class SyncEngine:
             it for rel, it in tracked.items()
             if rel in found and is_dir_stat(found[rel]) != it.is_folder
         ]
-        missing = {
-            rel: it for rel, it in tracked.items() if rel not in found
-        }
+        missing = self._really_missing(tracked, found)
+        self._report_unscannable(unreadable, tracked, found, full=dirs is None)
         new = sorted(
             (rel for rel in found if rel not in tracked or tracked[rel] in type_changed),
             key=lambda r: (r.count("/"), r),
@@ -1067,7 +1163,7 @@ class SyncEngine:
         nearest existing parent if it's gone (so its removal is noticed)."""
         dirs = set()
         for d in scope:
-            while d and not (self.root / d).is_dir():
+            while d and (self._symlink_above(d) or not (self.root / d).is_dir()):
                 d = posixpath.dirname(d)
             under = lambda p, d=d: d == p or d.startswith(p + "/")  # noqa: E731
             if d and (self.rules.ignored(d) or any(under(ex) for ex in excluded_paths)
@@ -1316,6 +1412,8 @@ class SyncEngine:
                 self.db.remove_pending(rel)  # it completed; only the cleanup was lost
             elif rel in found and rel not in tracked:
                 continue  # still a new local item: this pass resumes it with the same id
+            elif rel not in found and not self._gone(rel):
+                continue  # still there, but the scan had to skip it
             else:
                 # The local item is gone (deleted/renamed while we were down).
                 self._guard(rel, self._abandon_intent, intent)

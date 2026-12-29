@@ -91,8 +91,9 @@ sed -e 's|%h/.local/bin/gdrivesync|/usr/bin/gdrivesync|' \
 
 # --- docs --------------------------------------------------------------------
 doc="$pkg/usr/share/doc/gdrivesync"
-mkdir -p "$doc"
-cp "$repo/README.md" "$repo/docs/DESIGN.md" "$doc/"
+mkdir -p "$doc/docs"      # same layout as the repo, so the README's links work
+cp "$repo/README.md" "$doc/"
+cp -r "$repo"/docs/*.md "$repo/docs/screenshots" "$doc/docs/"
 # Which libraries (and versions) are inside; their licences are in each
 # /usr/lib/gdrivesync/vendor/*.dist-info.
 {

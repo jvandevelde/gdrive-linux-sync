@@ -42,7 +42,7 @@ wget -q -O /etc/apt/keyrings/gdrivesync.gpg "$url/gdrivesync.gpg"
 wget -q -O /etc/apt/sources.list.d/gdrivesync.sources "$url/gdrivesync.sources"
 update() { apt-get update -qq -o APT::Update::Error-Mode=any 2>&1; }
 out=$(update) && [ -z "$out" ] || fail "apt update: $out"
-grep -q by-hash http.log || fail "index not fetched by hash"
+grep -q 'by-hash.* 200 ' http.log || fail "index not fetched by hash: $(cat http.log)"
 apt-get install -y -qq --no-install-recommends gdrivesync >/dev/null
 [ "$(installed)" = 0.0.1 ] || fail "installed $(installed)"
 

@@ -200,6 +200,23 @@ def test_local_rename_detected_by_scan(env):
     assert env.drive.uploads == [] and not env.drive.files[f["id"]]["trashed"]
 
 
+def test_just_written_file_moved_into_new_folder_is_moved_not_reuploaded(env):
+    env.start()
+    write(env.root / "a.txt", b"content")
+    env.sync()
+    [item] = env.db.all()
+    env.drive.uploads.clear()
+    env.eng.settle_s = 60  # the move comes before the file counts as settled
+    (env.root / "New").mkdir()
+    os.rename(env.root / "a.txt", env.root / "New/a.txt")
+    env.eng.local_move_event("a.txt", "New/a.txt")  # New isn't on Drive yet
+    env.sync()
+    assert not env.drive.files[item.file_id]["trashed"]
+    assert env.drive.live() == {"New": "dir", "New/a.txt": b"content"}
+    assert env.db.by_path("New/a.txt").file_id == item.file_id
+    assert env.drive.uploads == []
+
+
 def test_offline_folder_rename_moves_children_not_reuploads(env):
     d = env.drive.add("Old", mime=FOLDER_MIME)
     f = env.drive.add("a.txt", parent=d["id"], data=b"aaa")

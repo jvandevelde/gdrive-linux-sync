@@ -215,6 +215,10 @@ def test_file_action_without_the_service(session_bus, display, tmp_path):
     assert proc.returncode == 0 and "all checks passed" in proc.stdout, proc.stderr[-3000:]
 
 
+def test_program_that_cannot_start_reports_why(session_bus, display, tmp_path):
+    run_harness("gio_harness.py", tmp_path, session_bus, display, tmp_path)
+
+
 @pytest.mark.skipif(not HAVE_TRAY, reason="needs GTK 3 + AyatanaAppIndicator3")
 def test_tray(service, session_bus, display, notifications, tmp_path):
     drive, root, d, call, client, docs, videos = service

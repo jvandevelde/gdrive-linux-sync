@@ -113,8 +113,9 @@ def run(argv, callback=None):
             argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
         )
     except GLib.Error as e:
+        message = e.message  # `e` is gone by the time the lambda runs
         if callback:
-            GLib.idle_add(lambda: callback(False, "", e.message) and False)
+            GLib.idle_add(lambda: callback(False, "", message) and False)
         return
 
     def done(p, res):
@@ -188,7 +189,8 @@ class LineStream:
                 argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE
             )
         except GLib.Error as e:
-            GLib.idle_add(lambda: self._finish(False, e.message) and False)
+            message = e.message  # `e` is gone by the time the lambda runs
+            GLib.idle_add(lambda: self._finish(False, message) and False)
             return
         self.stream = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
         self._read()

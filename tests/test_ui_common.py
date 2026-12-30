@@ -17,6 +17,22 @@ def state(paused=False, errors=None, active=None, recent=None, stopped=False,
     }]}
 
 
+def test_files_integration():
+    f = ui.files_integration
+    assert f({"extension_installed": True, "nautilus_python": True}) == (  # GNOME
+        "Installed — restart Files to pick up updates", True,
+        "Installed — restart Files: nautilus -q")
+    assert "python3-nautilus" in f({"nautilus_python": False})[0]
+    cosmic = {"cosmic": True, "nautilus": False}
+    assert f({"file_managers": cosmic, "nautilus_python": False}) == (
+        "Not installed", False, "Installed")
+    assert f({"file_managers": cosmic, "cosmic_actions": True}) == (
+        "Right-click menu installed", True, "Installed")
+    both = {"file_managers": {"cosmic": True, "nautilus": True}, "cosmic_actions": True}
+    assert f(both)[:2] == ("COSMIC Files: Right-click menu installed\nNautilus: Not installed",
+                           False)
+
+
 def test_summary_states():
     assert ui.summarize(None).state == "stopped"
     assert ui.summarize(state()).label == "Up to date"

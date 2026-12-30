@@ -768,6 +768,10 @@ def cmd_tray(args: argparse.Namespace) -> int:
     return _launch_gui("gdrivesync_tray.py", [])
 
 
+def cmd_file_action(args: argparse.Namespace) -> int:
+    return _launch_gui("gdrivesync_action.py", [args.action, *args.path])
+
+
 def cmd_settings(args: argparse.Namespace) -> int:
     extra = ["--page", args.page] if args.page else []
     if args.problems:
@@ -790,7 +794,7 @@ def cmd_install_desktop(args: argparse.Namespace) -> int:
 
 
 def _config_json(s) -> dict:
-    from gdrivesync import desktop_install
+    from gdrivesync import cosmic, desktop_install
     from gdrivesync.pairs import excluded_listing
 
     pairs = []
@@ -817,6 +821,8 @@ def _config_json(s) -> dict:
             "extension_installed": desktop_install.paths()["extension"].exists(),
             "nautilus_python": desktop_install.nautilus_python_installed(),
             "tray_autostart": desktop_install.paths()["autostart"].exists(),
+            "file_managers": desktop_install.file_managers(),
+            "cosmic_actions": cosmic.actions_installed(),
         },
     }
 
@@ -940,10 +946,17 @@ def build_parser() -> argparse.ArgumentParser:
     op.set_defaults(func=cmd_open)
 
     ins = sub.add_parser("install-desktop",
-                         help="install the Nautilus extension, file types and sidebar bookmarks")
+                         help="add gdrivesync to the file manager (Nautilus or COSMIC Files), "
+                              "app grid and top bar")
     ins.add_argument("--uninstall", action="store_true")
     ins.add_argument("--no-bookmarks", action="store_true", help="don't add sidebar bookmarks")
     ins.add_argument("--no-tray", action="store_true", help="don't start the tray icon at login")
+
+    fa = sub.add_parser("file-action",
+                        help="what the right-click menu in COSMIC Files runs")
+    fa.add_argument("action", choices=["open", "copy-link", "remove-local"])
+    fa.add_argument("path", nargs="+")
+    fa.set_defaults(func=cmd_file_action)
 
     tr = sub.add_parser("tray", help="show the status icon in the top bar")
     tr.set_defaults(func=cmd_tray)

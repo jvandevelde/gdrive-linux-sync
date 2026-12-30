@@ -23,8 +23,9 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 import ui_gio  # noqa: E402
 from ui_common import (  # noqa: E402
-    SETTINGS_ID, SERVICE_UNIT, autostart_entry, autostart_path, cli_command, journal_argv, log_time,
-    ops_argv, parse_journal_line, parse_ops_line, sentence, short_time, summarize,
+    SETTINGS_ID, SERVICE_UNIT, autostart_entry, autostart_path, cli_command, files_integration,
+    journal_argv, log_time, ops_argv, parse_journal_line, parse_ops_line, sentence, short_time,
+    summarize,
 )
 
 APPLY_DELAY_MS = 700
@@ -656,8 +657,9 @@ class SettingsWindow(Adw.ApplicationWindow):
         startup.add(self.tray_switch)
         page.add(startup)
 
-        files = Adw.PreferencesGroup(title="Files (Nautilus)")
-        self.ext_row = row("Status icons and right-click menu in Files", "")
+        files = Adw.PreferencesGroup(title="Files")
+        self.files_installed_message = "Installed"
+        self.ext_row = row("Google Drive in the file manager", "")
         self.ext_btn = button("Install", on_click=self.install_desktop)
         self.ext_row.add_suffix(self.ext_btn)
         files.add(self.ext_row)
@@ -684,12 +686,7 @@ class SettingsWindow(Adw.ApplicationWindow):
             self.newer.set_active(bool(cfg.get("prefer_newer_on_rebuild")))
             d = cfg.get("desktop", {})
             self.tray_switch.set_active(bool(d.get("tray_autostart")))
-            installed = d.get("extension_installed")
-            if not d.get("nautilus_python", True):
-                sub = "Needs the python3-nautilus package: sudo apt install python3-nautilus"
-            else:
-                sub = "Installed — restart Files to pick up updates" if installed else \
-                    "Not installed"
+            sub, installed, self.files_installed_message = files_integration(d)
             self.ext_row.set_subtitle(GLib.markup_escape_text(sub))
             self.ext_btn.set_label("Reinstall" if installed else "Install")
             paths = cfg.get("paths", {})
@@ -755,7 +752,7 @@ class SettingsWindow(Adw.ApplicationWindow):
 
     def install_desktop(self):
         def done(_out):
-            self.toast("Installed — restart Files: nautilus -q")
+            self.toast(self.files_installed_message)
             self.reload_config()
         self.cli(["install-desktop"], done, "Couldn't install the Files integration")
 

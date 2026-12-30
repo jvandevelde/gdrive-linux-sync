@@ -1,10 +1,12 @@
-"""`gdrivesync install-desktop`: hook gdrivesync into the GNOME desktop.
+"""`gdrivesync install-desktop`: hook gdrivesync into the desktop (GNOME or COSMIC).
 
 * Nautilus extension → ~/.local/share/nautilus-python/extensions/
+* COSMIC Files right-click actions and sidebar favourites (see cosmic.py)
 * file types for the .gdoc/.gsheet/… link files + a handler that opens them in
-  the browser (double-click in Nautilus)
-* a Nautilus sidebar bookmark per synced folder
+  the browser (double-click in the file manager)
+* a sidebar bookmark per synced folder (Nautilus and GTK file dialogs)
 
+The file manager parts are installed for whichever of the two is present.
 Everything goes in the user's home; `--uninstall` removes it again.
 """
 
@@ -18,7 +20,7 @@ import sys
 from importlib import resources
 from pathlib import Path
 
-from gdrivesync import config
+from gdrivesync import config, cosmic
 
 MIME_TYPES = [
     "application/x-gdrivesync-gdoc",
@@ -108,6 +110,13 @@ def tray_autostart_entry(cli: str) -> str:
     ])
 
 
+def file_managers() -> dict[str, bool]:
+    """Which supported file managers are here. Nautilus if we can't tell."""
+    has_cosmic = cosmic.installed()
+    return {"cosmic": has_cosmic,
+            "nautilus": shutil.which("nautilus") is not None or not has_cosmic}
+
+
 def nautilus_python_installed() -> bool:
     patterns = [
         "/usr/lib/*/nautilus/extensions-4/libnautilus-python.so",
@@ -153,10 +162,12 @@ def install(settings: config.Settings, *, bookmarks: bool = True,
     notes = []
     p = paths()
     pkg = resources.files("gdrivesync") / "desktop"
+    managers = file_managers()
 
-    p["extension"].parent.mkdir(parents=True, exist_ok=True)
-    p["extension"].write_text((pkg / "gdrivesync_nautilus.py").read_text())
-    notes.append(f"Nautilus extension → {p['extension']}")
+    if managers["nautilus"]:
+        p["extension"].parent.mkdir(parents=True, exist_ok=True)
+        p["extension"].write_text((pkg / "gdrivesync_nautilus.py").read_text())
+        notes.append(f"Nautilus extension → {p['extension']}")
 
     p["mime"].parent.mkdir(parents=True, exist_ok=True)
     p["mime"].write_text((pkg / "gdrivesync-mime.xml").read_text())
@@ -186,10 +197,38 @@ def install(settings: config.Settings, *, bookmarks: bool = True,
             p["bookmarks"].write_text("\n".join(existing + added) + "\n")
             notes.append(f"Sidebar bookmarks added: {', '.join(b.split(' ', 1)[1] for b in added)}")
 
-    if not nautilus_python_installed():
-        notes.append("⚠ python3-nautilus isn't installed — the extension needs it: "
-                     "sudo apt install python3-nautilus")
-    notes.append("Restart Nautilus to load the extension: nautilus -q")
+    if managers["cosmic"]:
+        notes += _install_cosmic(settings, bookmarks)
+    if managers["nautilus"]:
+        if not nautilus_python_installed():
+            notes.append("⚠ python3-nautilus isn't installed — the extension needs it: "
+                         "sudo apt install python3-nautilus")
+        notes.append("Restart Nautilus to load the extension: nautilus -q")
+    return notes
+
+
+def _roots(settings: config.Settings) -> list[Path]:
+    return [p.root.resolve() for p in settings.pairs]
+
+
+def _cosmic_step(key: str, step) -> tuple[object, list[str]]:
+    """Run one change to a COSMIC Files setting; a file we can't read is left alone."""
+    try:
+        return step(), []
+    except (OSError, ValueError) as e:
+        return None, [f"⚠ Left {cosmic.config_path(key)} unchanged: {e}"]
+
+
+def _install_cosmic(settings: config.Settings, bookmarks: bool) -> list[str]:
+    _, notes = _cosmic_step(cosmic.ACTIONS, lambda: cosmic.install_actions(cli_exe()))
+    if not notes:
+        notes = ["Google Drive actions added to the right-click menu in COSMIC Files"]
+    if bookmarks and settings.pairs:
+        added, problems = _cosmic_step(
+            cosmic.FAVORITES, lambda: cosmic.add_favorites(_roots(settings)))
+        notes += problems
+        if added:
+            notes.append("COSMIC Files sidebar: added " + ", ".join(f.name for f in added))
     return notes
 
 
@@ -209,4 +248,16 @@ def uninstall(settings: config.Settings) -> list[str]:
         if kept != lines:
             p["bookmarks"].write_text("\n".join(kept) + ("\n" if kept else ""))
             removed.append("sidebar bookmarks")
-    return [f"removed {r}" for r in removed] + ["Restart Nautilus: nautilus -q"]
+    # Whatever is installed now: the file manager may have been removed since.
+    problems = []
+    for key, what, step in (
+        (cosmic.ACTIONS, "COSMIC Files right-click actions", cosmic.remove_actions),
+        (cosmic.FAVORITES, "COSMIC Files sidebar folders",
+         lambda: cosmic.remove_favorites(_roots(settings))),
+    ):
+        done, notes = _cosmic_step(key, step)
+        problems += notes
+        if done:
+            removed.append(what)
+    restart = ["Restart Nautilus: nautilus -q"] if file_managers()["nautilus"] else []
+    return [f"removed {r}" for r in removed] + problems + restart

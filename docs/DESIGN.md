@@ -1,6 +1,6 @@
 # gdrive-linux-sync — Design
 
-A Dropbox-style Google Drive sync client for Ubuntu/GNOME, with Nautilus
+A Dropbox-style Google Drive sync client for Ubuntu/GNOME and Pop!_OS/COSMIC, with Nautilus
 integration. Personal-use tool.
 
 ## Scope (v1)
@@ -184,6 +184,17 @@ Nautilus 4 (GTK 4) and 3 extension APIs.
 (`application/x-gdrivesync-gdoc`, …) with a hidden handler running
 `gdrivesync open %f` (opens the URL in the browser), and adds a sidebar bookmark
 per pair. `--uninstall` reverts it.
+
+**COSMIC Files** has no extensions, so there are no emblems. `cosmic.py` instead adds
+entries to two of its settings files (RON lists, reloaded live): `context_actions` runs
+`gdrivesync file-action …`, and `favorites` is the sidebar. The files may hold the user's own
+entries, so they're split and rejoined as text, never parsed into values and rewritten; one
+that isn't a plain list is left alone with a warning. Folders are added as `Path("…")`, not
+the newer `Named(…)`, which older versions can't read. `desktop/gdrivesync_action.py` (GTK 4)
+does the actions over the same D-Bus API as the Nautilus extension. Wayland only accepts a
+clipboard from a focused window after a click, hence its Copy button; the process then stays
+until something else is copied, since the clipboard goes with it. **Still to be verified on a
+real COSMIC desktop.**
 
 **Testing:** `tests/test_nautilus_ext.py` runs the real extension on the system
 Python (PyGObject) against the real service on a private session bus; only the
@@ -507,7 +518,8 @@ The cost: security fixes in the bundled libraries need a rebuild — the version
 are listed in `/usr/share/doc/gdrivesync/BUNDLED.txt`. Depends only on
 `python3`, `ca-certificates` and the GTK/libadwaita introspection packages
 (the desktop parts run on the system Python and need only PyGObject);
-recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` byte-compiles
+recommends `python3-nautilus | cosmic-files` (so Pop!_OS doesn't pull in Nautilus
+parts) and AyatanaAppIndicator. `postinst` byte-compiles
 with `compileall`, `prerm` removes the `__pycache__` directories.
 Desktop integration stays per user (`gdrivesync install-desktop`).
 

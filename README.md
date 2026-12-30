@@ -1,9 +1,11 @@
 # gdrive-linux-sync
 
-Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal project.
+Dropbox-style Google Drive sync for Ubuntu (GNOME) and Pop!_OS (COSMIC), with file manager
+integration. Personal project.
 
 - **Two-way sync** of one or more folder pairs, running as a background service.
-- **Files (Nautilus) integration**: status emblems, *Open in Google Drive*, selective sync.
+- **File manager integration**: *Open in Google Drive* and selective sync from the
+  right-click menu, in Nautilus and COSMIC Files; status emblems in Nautilus.
 - **Status icon and settings window**, with notifications when something needs attention.
 - **Careful with your data**: conflicting edits are kept as copies, deletions go to the
   trash, and mass deletions are held back until you confirm.
@@ -16,7 +18,7 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 1. Create a Google OAuth client of type **Desktop app** and save its JSON as
    `~/.config/gdrivesync/client_secret.json`
    ([step by step](docs/google-oauth.md)).
-2. On Ubuntu 24.04 or later, add the apt repository and install it
+2. On Ubuntu or Pop!_OS 24.04 or later, add the apt repository and install it
    ([or download the `.deb`](docs/installation.md#2-install-the-package)):
    ```sh
    sudo wget -O /etc/apt/keyrings/gdrivesync.gpg https://jvandevelde.github.io/gdrive-linux-sync/gdrivesync.gpg
@@ -34,7 +36,7 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 4. Add the Files integration and status icon:
    ```sh
    gdrivesync install-desktop
-   nautilus -q                                  # restart Files to load it
+   nautilus -q                                  # restart Files to load it (not on COSMIC)
    gdrivesync tray &                            # starts by itself from the next login
    ```
 
@@ -44,7 +46,7 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 |---|---|
 | [Installation](docs/installation.md) | Installing and updating, choosing folders, running the service |
 | [Google OAuth client](docs/google-oauth.md) | Creating your Google sign-in client: Personal mode, or a published app |
-| [Desktop integration](docs/desktop.md) | Files emblems and menus, status icon, settings window |
+| [Desktop integration](docs/desktop.md) | GNOME and COSMIC: file manager menus and emblems, status icon, settings window |
 | [Configuration](docs/configuration.md) | Selective sync, ignore patterns, polling, parallel transfers |
 | [Command reference](docs/cli.md) | Every `gdrivesync` command and its options |
 | [How sync works](docs/how-sync-works.md) | What happens on edits, deletes, conflicts and missed changes |

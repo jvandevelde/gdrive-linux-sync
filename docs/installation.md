@@ -12,7 +12,7 @@ a JSON file saved as `~/.config/gdrivesync/client_secret.json`.
 
 ## 2. Install the package
 
-On Ubuntu 24.04 or later, add the apt repository and install from it:
+On Ubuntu or Pop!_OS 24.04 or later, add the apt repository and install from it:
 
 ```sh
 sudo wget -O /etc/apt/keyrings/gdrivesync.gpg https://jvandevelde.github.io/gdrive-linux-sync/gdrivesync.gpg
@@ -105,5 +105,5 @@ source, [install the service file](development.md#install-from-source) first.)
 
 ## 5. Add the desktop integration
 
-Emblems and menus in Files, a status icon and a settings window: see
+File manager menus (and emblems, in Nautilus), a status icon and a settings window: see
 [Desktop integration](desktop.md).

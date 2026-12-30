@@ -19,6 +19,8 @@ Check the service is running (`systemctl --user status gdrivesync`) and that Nau
 loaded the extension (`nautilus -q`, then reopen it). Setup is in
 [Desktop integration](desktop.md#nautilus-files-integration).
 
+COSMIC Files can't show emblems; [what works on COSMIC](desktop.md#cosmic-files-integration).
+
 ## Many files deleted at once
 
 If more than half (and over 100) of a pair's files vanish at once, on either side, the

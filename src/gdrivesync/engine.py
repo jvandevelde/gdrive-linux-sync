@@ -1129,7 +1129,7 @@ class SyncEngine:
             self._guard(rel, self._local_new_folder, rel)
 
         # 2. Moves/renames the watcher missed: pair missing items with new files.
-        new_files = self._detect_moves(missing, new_files, found, settled)
+        new_files = self._detect_moves(missing, new_files, found)
 
         n_missing = sum(1 for it in missing.values() if not it.is_folder)
         n_files = self.db.count_files()
@@ -1213,7 +1213,7 @@ class SyncEngine:
             return
         self._tasks.start(result, lambda: self._ok(rel), lambda e: self._fail(rel, e))
 
-    def _detect_moves(self, missing, new_files, found, settled) -> list[str]:
+    def _detect_moves(self, missing, new_files, found) -> list[str]:
         by_size: dict[int, list[Item]] = {}
         stubs: dict[str, Item] = {}
         for it in missing.values():
@@ -1231,7 +1231,9 @@ class SyncEngine:
             if rel.endswith(STUB_EXTS):
                 sid = read_stub_id(self._abs(rel))
                 match = stubs.pop(sid, None) if sid else None
-            elif st.st_size in by_size and settled(st):
+            elif st.st_size in by_size:
+                # Even if written moments ago: the same content is the same file,
+                # and passing it over would trash it on Drive and upload it again.
                 h = md5_file(self._abs(rel))
                 cands = by_size[st.st_size]
                 match = next((c for c in cands if c.md5 == h), None)

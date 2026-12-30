@@ -16,6 +16,7 @@ BUS_NAME = APP_ID  # owned by the sync service
 # and quits, so Settings would never open while the service runs.
 SETTINGS_ID = APP_ID + ".Settings"
 TRAY_ID = APP_ID + ".Tray"
+ACTION_ID = APP_ID + ".FileAction"
 OBJECT_PATH = "/io/github/jvandevelde/GDriveSync"
 INTERFACE = BUS_NAME
 SERVICE_UNIT = "gdrivesync.service"
@@ -52,6 +53,30 @@ def cli_command() -> list[str]:
 
 def systemctl_command() -> list[str]:
     return shlex.split(os.environ.get("GDRIVESYNC_SYSTEMCTL", "systemctl")) + ["--user"]
+
+
+def files_integration(desktop: dict) -> tuple[str, bool, str]:
+    """(subtitle, installed, message after installing) for the Files row in
+    Settings, from the "desktop" part of `gdrivesync config --json`."""
+    managers = desktop.get("file_managers") or {"nautilus": True}
+    nautilus, cosmic = managers.get("nautilus"), managers.get("cosmic")
+    parts, installed = [], True
+    if cosmic:
+        done = bool(desktop.get("cosmic_actions"))
+        installed = installed and done
+        parts.append("Right-click menu installed" if done else "Not installed")
+    if nautilus:
+        done = bool(desktop.get("extension_installed"))
+        installed = installed and done
+        if not desktop.get("nautilus_python", True):
+            parts.append("Needs the python3-nautilus package: sudo apt install python3-nautilus")
+        else:
+            parts.append("Installed — restart Files to pick up updates" if done
+                         else "Not installed")
+    if cosmic and nautilus:
+        parts = [f"COSMIC Files: {parts[0]}", f"Nautilus: {parts[1]}"]
+    message = "Installed — restart Files: nautilus -q" if nautilus else "Installed"
+    return "\n".join(parts), installed, message
 
 
 def autostart_path() -> str:

@@ -62,7 +62,7 @@ cat > index.html <<EOF
 <title>gdrivesync apt repository</title>
 <body style="font-family: sans-serif; max-width: 50em; margin: 2em auto; padding: 0 1em">
 <h1>gdrivesync apt repository</h1>
-<p>For Ubuntu 24.04 or later. To add it, install gdrivesync and get its updates with apt:</p>
+<p>For Ubuntu or Pop!_OS 24.04 or later. To add it, install gdrivesync and get its updates with apt:</p>
 <pre style="overflow-x: auto">sudo wget -O /etc/apt/keyrings/gdrivesync.gpg $url/gdrivesync.gpg
 sudo wget -O /etc/apt/sources.list.d/gdrivesync.sources $url/gdrivesync.sources
 sudo apt update

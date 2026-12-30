@@ -121,11 +121,11 @@ Section: net
 Priority: optional
 Homepage: https://github.com/jvandevelde/gdrive-linux-sync
 Depends: python3 (>= 3.10), ca-certificates, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
-Recommends: python3-nautilus, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
-Description: Dropbox-style Google Drive sync for Ubuntu
+Recommends: python3-nautilus | cosmic-files, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Description: Dropbox-style Google Drive sync for Ubuntu and Pop!_OS
  Two-way sync of one or more folder pairs with Google Drive as a systemd user
- service, with Files (Nautilus) status emblems and context menu, a top-bar
- status icon and a settings window. Uses your own Google OAuth client.
+ service, with Files (Nautilus) status emblems and context menu, COSMIC Files
+ right-click actions, a top-bar status icon and a settings window. Uses your own Google OAuth client.
  .
  After installing: gdrivesync login, gdrivesync pair add …, then
  systemctl --user enable --now gdrivesync and gdrivesync install-desktop.

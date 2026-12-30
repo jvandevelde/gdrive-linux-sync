@@ -1,17 +1,31 @@
 import json
+import shutil
 
 import pytest
 from fakedrive import FakeDrive
 
-from gdrivesync import cli, config, desktop_install
+from gdrivesync import cli, config, cosmic, desktop_install
 from gdrivesync.pull import pull
 from gdrivesync.state import StateDB
+
+
+def use_file_managers(monkeypatch, *names):
+    """Pretend that, of the file managers, only these are installed."""
+    real = shutil.which
+
+    def which(cmd, *args, **kw):
+        if cmd in ("nautilus", "cosmic-files"):
+            return f"/usr/bin/{cmd}" if cmd in names else None
+        return real(cmd, *args, **kw)
+    monkeypatch.setattr("shutil.which", which)
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdgcfg"))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "sysshare"))
+    use_file_managers(monkeypatch, "nautilus")
     for name, value in {
         "CONFIG_DIR": tmp_path / "cfg", "DATA_DIR": tmp_path / "data",
         "SETTINGS_FILE": tmp_path / "cfg/settings.json", "STATE_DB": tmp_path / "data/state.db",
@@ -44,6 +58,7 @@ def test_install_and_uninstall(home, capsys):
     assert "nautilus -q" in out
     assert " settings" in p["app"].read_text() and "Name=Google Drive Sync" in p["app"].read_text()
     assert " tray" in p["autostart"].read_text()
+    assert not cosmic.config_path("x").parent.exists()  # no COSMIC here: untouched
 
     assert cli.main(["config", "--json"]) == 0
     cfg = json.loads(capsys.readouterr().out)
@@ -58,6 +73,61 @@ def test_install_and_uninstall(home, capsys):
     assert not p["extension"].exists() and not p["mime"].exists() and not p["desktop"].exists()
     assert not p["app"].exists() and not p["autostart"].exists()
     assert p["bookmarks"].read_text() == "file:///home/other Other\n"  # others' bookmarks kept
+
+
+def test_install_on_cosmic(home, monkeypatch, capsys):
+    tmp, settings, root = home
+    use_file_managers(monkeypatch, "cosmic-files")
+    p = desktop_install.paths()
+    assert cli.main(["install-desktop"]) == 0
+    out = capsys.readouterr().out
+    assert "autilus" not in out and "right-click menu in COSMIC Files" in out
+    assert not p["extension"].exists()
+    assert p["mime"].exists() and p["app"].exists() and p["autostart"].exists()
+    assert p["bookmarks"].exists()  # GTK file dialogs show these
+    actions = cosmic.config_path("context_actions").read_text()
+    assert actions.count("file-action") == 3
+    assert f'Path("{root.resolve()}")' in cosmic.config_path("favorites").read_text()
+
+    assert cli.main(["config", "--json"]) == 0
+    desktop = json.loads(capsys.readouterr().out)["desktop"]
+    assert desktop["file_managers"] == {"cosmic": True, "nautilus": False}
+    assert desktop["cosmic_actions"] is True and desktop["extension_installed"] is False
+
+    assert cli.main(["install-desktop"]) == 0  # idempotent
+    assert cosmic.config_path("context_actions").read_text() == actions
+
+    capsys.readouterr()
+    assert cli.main(["install-desktop", "--uninstall"]) == 0
+    assert "autilus" not in capsys.readouterr().out
+    assert not cosmic.config_path("context_actions").exists()
+    assert "Google Drive" not in cosmic.config_path("favorites").read_text()
+
+
+def test_install_with_both_file_managers(home, monkeypatch, capsys):
+    use_file_managers(monkeypatch, "cosmic-files", "nautilus")
+    assert cli.main(["install-desktop", "--no-bookmarks"]) == 0
+    assert "nautilus -q" in capsys.readouterr().out
+    assert desktop_install.paths()["extension"].exists() and cosmic.actions_installed()
+    assert not cosmic.config_path("favorites").exists()
+
+
+def test_nautilus_is_assumed_when_neither_is_found(home, monkeypatch):
+    use_file_managers(monkeypatch)
+    assert desktop_install.file_managers() == {"cosmic": False, "nautilus": True}
+
+
+def test_unreadable_cosmic_settings_are_left_alone(home, monkeypatch, capsys):
+    use_file_managers(monkeypatch, "cosmic-files")
+    path = cosmic.config_path("context_actions")
+    path.parent.mkdir(parents=True)
+    path.write_text('[(name: "half')
+    assert cli.main(["install-desktop"]) == 0
+    assert "Left" in capsys.readouterr().out
+    assert path.read_text() == '[(name: "half'
+    assert cosmic.config_path("favorites").exists()  # the rest still installs
+    assert cli.main(["install-desktop", "--uninstall"]) == 0
+    assert path.read_text() == '[(name: "half'
 
 
 def test_open_links(home, capsys):

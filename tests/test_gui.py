@@ -193,6 +193,32 @@ def test_settings_opens_while_the_service_runs(service, session_bus, display, tm
         proc.wait(timeout=10)
 
 
+@pytest.mark.skipif(not HAVE_GTK4, reason="needs GTK 4 + libadwaita for the system Python")
+def test_file_actions(service, session_bus, display, tmp_path):
+    drive, root, d, call, client, docs, videos = service
+    (tmp_path / "link").symlink_to(root)
+    run_harness("action_harness.py", tmp_path, session_bus, display, root)
+    deadline = time.monotonic() + 10
+    while (root / "Videos").exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not (root / "Videos").exists()  # removed here, by the real service…
+    assert not drive.files[videos["id"]].get("trashed")  # …but still on Drive
+    assert (root / "Docs").exists()  # cancelled
+
+
+@pytest.mark.skipif(not HAVE_GTK4, reason="needs GTK 4 + libadwaita for the system Python")
+def test_file_action_without_the_service(session_bus, display, tmp_path):
+    env, _ = harness_env(tmp_path, session_bus, display, tmp_path)
+    env["NO_SERVICE"] = "1"
+    proc = subprocess.run([PY, str(HERE / "gui/action_harness.py")], env=env, timeout=60,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0 and "all checks passed" in proc.stdout, proc.stderr[-3000:]
+
+
+def test_program_that_cannot_start_reports_why(session_bus, display, tmp_path):
+    run_harness("gio_harness.py", tmp_path, session_bus, display, tmp_path)
+
+
 @pytest.mark.skipif(not HAVE_TRAY, reason="needs GTK 3 + AyatanaAppIndicator3")
 def test_tray(service, session_bus, display, notifications, tmp_path):
     drive, root, d, call, client, docs, videos = service

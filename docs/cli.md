@@ -221,7 +221,8 @@ Open a Google Docs link file, or any synced item, in the browser.
 
 ### `install-desktop`
 
-Install the Files (Nautilus) extension, file types, sidebar bookmarks, the app grid entry
+Add gdrivesync to the desktop: the Nautilus extension or COSMIC Files right-click menu
+(whichever file manager you have), file types, sidebar bookmarks, the app launcher entry
 and the status icon at login.
 
 | Option | Meaning |
@@ -229,6 +230,22 @@ and the status icon at login.
 | `--uninstall` | Remove all of it |
 | `--no-bookmarks` | Don't add sidebar bookmarks |
 | `--no-tray` | Don't start the status icon at login |
+
+### `file-action`
+
+```sh
+gdrivesync file-action ACTION PATH
+```
+
+What the right-click menu in COSMIC Files runs. Shows its result, or what went wrong, in a
+window. Needs the sync service running.
+
+| Argument | Meaning |
+|---|---|
+| `open` | Open the item in Google Drive, in the browser |
+| `copy-link` | Show the item's Google Drive link, with a button to copy it |
+| `remove-local` | After asking, remove the folder's local copy and stop syncing it; it stays on Drive |
+| `PATH` | A file or folder inside a synced folder |
 
 ### `tray`
 

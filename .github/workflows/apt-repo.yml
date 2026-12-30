@@ -1,0 +1,71 @@
+name: apt repository
+
+# Publishes the newest releases as a signed apt repository on GitHub Pages. Runs after
+# each release (from ci.yml), or by hand, e.g. after changing the signing key.
+# The one-time setup is described in docs/development.md.
+on:
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      APT_SIGNING_KEY: { required: false }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.key.outputs.ready }}
+    env:
+      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+    steps:
+      - name: Is it set up?
+        id: key
+        run: |
+          if [ -n "$APT_SIGNING_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No APT_SIGNING_KEY secret, so the apt repository isn't published. See docs/development.md."
+          fi
+      - uses: actions/checkout@v6
+        if: steps.key.outputs.ready
+      - name: Build the repository from the newest releases
+        if: steps.key.outputs.ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt-utils gnupg
+          # The one before too, to go back to if a release turns out to be bad.
+          for tag in $(gh release list --exclude-drafts --exclude-pre-releases --limit 3 --json tagName --jq '.[].tagName'); do
+            gh release download "$tag" --pattern '*.deb' --dir debs
+          done
+          ./packaging/build-apt-repo.sh debs site "$URL"
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.key.outputs.ready
+        with:
+          path: site
+
+  deploy:
+    name: Publish
+    needs: build
+    if: needs.build.outputs.ready
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

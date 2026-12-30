@@ -48,7 +48,11 @@ jobs:
     if: needs.audit.outputs.publish == 'true' && github.event_name != 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: write
+      pages: write     # for the apt repository
+      id-token: write
     uses: ./.github/workflows/ci.yml
+    secrets:
+      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
     with:
       release: true
       notes: ${{ needs.audit.outputs.notes }}

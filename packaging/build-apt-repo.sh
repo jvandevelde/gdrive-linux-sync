@@ -28,10 +28,11 @@ cd "$site"
 apt-ftparchive packages pool > Packages
 gzip -9nk Packages
 # Pages caches each file for some minutes. Fetching the index by its hash keeps apt
-# from combining a new Release with an old Packages.
-mkdir -p by-hash/SHA256
+# from combining a new Release with an old Packages. apt asks for the strongest hash.
+mkdir -p by-hash/SHA256 by-hash/SHA512
 for f in Packages Packages.gz; do
     cp "$f" "by-hash/SHA256/$(sha256sum "$f" | cut -d' ' -f1)"
+    cp "$f" "by-hash/SHA512/$(sha512sum "$f" | cut -d' ' -f1)"
 done
 release=$(mktemp)
 apt-ftparchive \

@@ -511,6 +511,13 @@ recommends `python3-nautilus` and AyatanaAppIndicator. `postinst` byte-compiles
 with `compileall`, `prerm` removes the `__pycache__` directories.
 Desktop integration stays per user (`gdrivesync install-desktop`).
 
+The apt repository on GitHub Pages is rebuilt from the last three GitHub releases each time,
+so it has no state of its own. It's a flat repository (`Suites: ./`): one
+`Architecture: all` package that's the same for every Ubuntu release needs no suites or
+components. Indexes are fetched by hash, because Pages' CDN can briefly serve files from
+two different deployments. The signing key exists only as an Actions secret and in the
+maintainer's backup; users trust it for this repository alone (`Signed-By`).
+
 ### Deletion safeguards
 
 - **Local folder deletions.** Before trashing the folder on Drive, `_local_deleted()`

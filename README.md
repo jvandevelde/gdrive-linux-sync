@@ -16,10 +16,13 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 1. Create a Google OAuth client of type **Desktop app** and save its JSON as
    `~/.config/gdrivesync/client_secret.json`
    ([step by step](docs/google-oauth.md)).
-2. On Ubuntu 24.04 or later, download the newest `.deb` from
-   [Releases](https://github.com/jvandevelde/gdrive-linux-sync/releases/latest) and install it:
+2. On Ubuntu 24.04 or later, add the apt repository and install it
+   ([or download the `.deb`](docs/installation.md#2-install-the-package)):
    ```sh
-   sudo apt install ./gdrivesync_*_all.deb
+   sudo wget -O /etc/apt/keyrings/gdrivesync.gpg https://jvandevelde.github.io/gdrive-linux-sync/gdrivesync.gpg
+   sudo wget -O /etc/apt/sources.list.d/gdrivesync.sources https://jvandevelde.github.io/gdrive-linux-sync/gdrivesync.sources
+   sudo apt update
+   sudo apt install gdrivesync
    ```
 3. Sign in, choose what to sync, and start the service:
    ```sh
@@ -39,7 +42,7 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 
 | Page | What's in it |
 |---|---|
-| [Installation](docs/installation.md) | Installing, choosing folders, running the service |
+| [Installation](docs/installation.md) | Installing and updating, choosing folders, running the service |
 | [Google OAuth client](docs/google-oauth.md) | Creating your Google sign-in client: Personal mode, or a published app |
 | [Desktop integration](docs/desktop.md) | Files emblems and menus, status icon, settings window |
 | [Configuration](docs/configuration.md) | Selective sync, ignore patterns, polling, parallel transfers |
@@ -47,5 +50,5 @@ Dropbox-style Google Drive sync for Ubuntu, with Nautilus integration. Personal 
 | [How sync works](docs/how-sync-works.md) | What happens on edits, deletes, conflicts and missed changes |
 | [Dry run and logs](docs/dry-run-and-logs.md) | Previewing changes, the operation log, the service log |
 | [Troubleshooting](docs/troubleshooting.md) | Sign-in problems, held-back deletions, duplicates, rebuilding sync state |
-| [Development](docs/development.md) | Installing from source, building the `.deb`, tests, releases |
+| [Development](docs/development.md) | Installing from source, building the `.deb`, tests, releases, the apt repository |
 | [Design](docs/DESIGN.md) | Architecture and implementation notes |

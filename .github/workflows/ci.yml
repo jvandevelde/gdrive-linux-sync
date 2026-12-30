@@ -1,7 +1,8 @@
 name: CI
 
 # Every push: run all the tests, build the .deb, then install and test it on each
-# supported Ubuntu. On the default branch, that .deb is then published as a release.
+# supported Ubuntu. On the default branch, that .deb is then published as a release,
+# unless only docs, tests and the like changed (packaging/needs-release.sh).
 on:
   push:
     branches: ["**"]
@@ -10,6 +11,8 @@ on:
     inputs:
       release: { type: boolean, default: false }
       notes: { type: string, default: "" }
+    secrets:
+      APT_SIGNING_KEY: { required: false }
 
 permissions:
   contents: read
@@ -57,6 +60,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
+      needs-release: ${{ steps.version.outputs.needs-release }}
     steps:
       - uses: actions/checkout@v6
       - name: Choose the version
@@ -64,6 +68,8 @@ jobs:
         run: |
           version=$(./packaging/next-version.sh)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          needed=$(./packaging/needs-release.sh)
+          echo "needs-release=$needed" >> "$GITHUB_OUTPUT"
       - run: VERSION=${{ steps.version.outputs.version }} ./packaging/build-deb.sh
       - uses: actions/upload-artifact@v6
         with:
@@ -90,11 +96,15 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" ubuntu:${{ matrix.ubuntu }} \
             /repo/packaging/test-deb.sh /repo/dist/gdrivesync_${{ needs.build.outputs.version }}_all.deb
+      - name: Install and upgrade it from an apt repository
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" ubuntu:${{ matrix.ubuntu }} \
+            /repo/packaging/test-apt-repo.sh /repo/dist/gdrivesync_${{ needs.build.outputs.version }}_all.deb
 
   release:
     name: Publish release
     needs: [test, build, test-deb]
-    if: inputs.release || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    if: inputs.release || (needs.build.outputs.needs-release == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -113,3 +123,14 @@ jobs:
         run: |
           gh release create "v$VERSION" dist/*.deb --target "$GITHUB_SHA" \
             --title "gdrivesync $VERSION" --notes "$NOTES" --generate-notes
+
+  apt-repo:
+    name: Update apt repository
+    needs: release
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/apt-repo.yml
+    secrets:
+      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
